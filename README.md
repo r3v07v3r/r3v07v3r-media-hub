@@ -259,11 +259,16 @@ Playback is mpv, embedded inside the app's own window on Windows; there is no tr
 - **Up next.** When the app knows where the credits start (Aniskip's times for anime, or a chapter
   the release names as its end credits), an Up next card goes up with them and offers the next
   episode beside Skip credits; without those times, as with most TV releases, the card goes up for
-  the last minute of an episode longer than five minutes, with **Keep watching** in place of Skip
-  credits, which puts it away for that episode. At the end it starts the next episode after a
+  the last 5% of an episode longer than five minutes (between 30 seconds and two minutes), with
+  **Keep watching** in place of Skip credits, which puts it away for that episode. Whenever there is
+  a next episode, the control bar also has a **Next episode** button, so moving on never waits for
+  the card. At the end it starts the next episode after a
   10-second countdown. Pointing at the card or tabbing to it once the episode has ended calls the
   countdown off and leaves **Play next** for you to press; doing that during the credits, or
-  pressing Skip credits, does not.
+  pressing Skip credits, does not. Starting one title over another (Play next, the bar button, the
+  countdown, a party moving on) pauses the playing one at once and covers the window with "Loading
+  episode N" over the show's page; if the next one fails to start, that screen says why, with
+  **Try again** and **Close**.
 - **No Up next card** for a film, after the last aired episode, while the sleep timer is set to stop
   at the end of the episode, for anyone in a Watch Party but the host, or with **Play the next
   episode** switched off on the Settings page (that switch removes the card at the credits as well
@@ -316,8 +321,8 @@ Playback is mpv, embedded inside the app's own window on Windows; there is no tr
   has), which the next title keeps. Series and anime episodes are looked
   up by the show's IMDb id with the season and episode, and OpenSubtitles tries the title when that
   finds nothing, so later anime seasons and shows known by a Japanese name find subtitles too. An
-  anime's IMDb id comes from Simkl's public id search, which needs no Simkl sign-in. When every
-  connected service fails, the menu shows each one's reason.
+  anime's IMDb id comes from Simkl, so that needs Simkl connected under **Control centre → Accounts
+  → Tracking**; without it the search goes by title. When every connected service fails, the menu shows each one's reason.
 - **Anime4K** (optional): install the shader pack once from **Control centre → General → Performance
   & Display**. Installing also switches on **Use Anime4K while watching**, which appears there once
   the pack is installed; pick a mode, or switch it off to keep the shaders out of the player. While
