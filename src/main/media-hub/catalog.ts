@@ -1064,21 +1064,31 @@ async function resolveMetadata(
       logError('anime:grouped-videos', error)
       degraded = true
     }
-  } else if (type === 'anime' && (item.videos.length || episodesAhead)) {
+  } else if (type === 'anime') {
     // Ungrouped (single-season) anime: item.videos above is still
     // normalizeKitsuAnime's synthesized "Episode N" placeholder list —
     // Kitsu's own /anime/{id} record never carries real per-episode data,
     // only episodeCount. Real titles/thumbnails/synopses live on Kitsu's
     // separate /episodes sub-resource (see kitsuRealEpisodes) — try that
     // before falling back to keeping the placeholders, same as the grouped
-    // path already does per-season. Also when the record failed and a
-    // stand-in has no episodes at all: the list started beside it may
-    // well have come back, and is all the page needs to play.
+    // path already does per-season.
+    //
+    // Asked even when there are no placeholders: Kitsu gives a show that is
+    // still airing no episodeCount at all (One Piece, anything this season),
+    // so the placeholder list is empty exactly for the shows people are
+    // watching now, while /episodes still lists every episode. This used to
+    // be skipped on an empty list, and those shows had no episodes. The same
+    // holds when the record failed and a stand-in has no episodes: the list
+    // started beside it may well have come back, and is all the page needs.
     const real =
       episodesAhead && item.id === String(resolvedId)
         ? await episodesAhead
         : await kitsuRealEpisodes(animeKitsuId, item.id, priority)
     if (real.length) item.videos = real
+    // A show with episodes out and none listed is a failed read, not the
+    // truth: cached on the short TTL so the next visit asks again.
+    else if (!item.videos.length && !['upcoming', 'unreleased', 'tba'].includes(item.status || ''))
+      degraded = true
   }
 
   // Movie/series only — by this point resolvedId is a real IMDb id (either
