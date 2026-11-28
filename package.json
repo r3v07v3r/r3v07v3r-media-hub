@@ -1,6 +1,6 @@
 {
   "name": "r3v07v3r-media-hub",
-  "version": "1.0.83",
+  "version": "1.0.84",
   "description": "A desktop home for browsing, tracking, and playing movies, series, and anime",
   "main": "./out/main/index.js",
   "author": "R3v07v3R",
