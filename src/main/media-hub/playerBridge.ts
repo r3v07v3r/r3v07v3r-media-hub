@@ -1575,7 +1575,21 @@ async function resetSubtitleTiming(): Promise<void> {
 }
 
 type SelectedSubtitle =
-  { ok: true; cues: SubtitleCue[] } | { ok: false; problem: SubtitleSyncProblem }
+  | { ok: true; sid: number; file: string; cues: SubtitleCue[] }
+  | { ok: false; problem: SubtitleSyncProblem }
+
+/** Which subtitle is on: its track id and, for a file, the file. */
+async function selectedSubtitleIdentity(): Promise<{ sid: number; file: string } | null> {
+  const [sid, trackList] = await Promise.all([
+    player.get('sid').catch(() => undefined),
+    player.get<unknown[]>('track-list').catch(() => [])
+  ])
+  if (typeof sid !== 'number') return null
+  const track = (Array.isArray(trackList) ? trackList : [])
+    .map((entry) => entry as { type?: unknown; id?: unknown; 'external-filename'?: unknown })
+    .find((entry) => entry.type === 'sub' && entry.id === sid)
+  return track ? { sid, file: String(track['external-filename'] ?? '') } : null
+}
 
 /**
  * The lines of the subtitle track that is on, read from its file. Only a
@@ -1608,12 +1622,12 @@ async function selectedSubtitleCues(): Promise<SelectedSubtitle> {
       cueCache.mtimeMs === stat.mtimeMs &&
       cueCache.size === stat.size
     ) {
-      return { ok: true, cues: cueCache.cues }
+      return { ok: true, sid, file, cues: cueCache.cues }
     }
     const cues = parseSubtitleCues(await fs.promises.readFile(file, 'utf8'))
     if (cues.length === 0) return { ok: false, problem: 'unreadable' }
     cueCache = { file, mtimeMs: stat.mtimeMs, size: stat.size, cues }
-    return { ok: true, cues }
+    return { ok: true, sid, file, cues }
   } catch {
     return { ok: false, problem: 'unreadable' }
   }
@@ -1653,6 +1667,12 @@ async function autoSyncSubtitles(): Promise<SubtitleSyncOutcome> {
     centreOnly: channels >= 6
   })
   if (lastLoad !== load) throw new Error('The title changed while listening.')
+  // Another subtitle picked or downloaded while this listened: the fit is
+  // for the old one's lines, and applying it would put the new one out.
+  const now = await selectedSubtitleIdentity()
+  if (!now || now.sid !== selected.sid || now.file !== selected.file) {
+    return { ok: false, problem: 'subtitle-changed' }
+  }
   if (!samples || samples.length < AUTO_SYNC_MIN_AUDIO_SECONDS * AUDIO_WINDOW_SAMPLE_RATE) {
     return { ok: false, problem: 'not-enough-audio' }
   }
@@ -1802,6 +1822,20 @@ async function runCommand(command: PlayerCommand): Promise<PlayerCommandOutcome>
       const seconds = Number(command.seconds)
       if (!Number.isFinite(seconds)) throw new Error('Invalid subtitle delay.')
       await player.set('sub-delay', clamp(seconds, -SUBTITLE_DELAY_LIMIT, SUBTITLE_DELAY_LIMIT))
+      return
+    }
+    case 'nudge-subtitle-delay': {
+      const seconds = Number(command.seconds)
+      if (!Number.isFinite(seconds) || Math.abs(seconds) > SUBTITLE_DELAY_LIMIT) {
+        throw new Error('Invalid subtitle delay.')
+      }
+      // mpv's `add` reads and writes in one step on its side, so presses
+      // arriving back to back stack instead of racing a read here.
+      await player.command('add', 'sub-delay', seconds)
+      const delay = await player.get<number>('sub-delay').catch(() => 0)
+      if (Math.abs(delay) > SUBTITLE_DELAY_LIMIT) {
+        await player.set('sub-delay', clamp(delay, -SUBTITLE_DELAY_LIMIT, SUBTITLE_DELAY_LIMIT))
+      }
       return
     }
     case 'auto-sync-subtitles':

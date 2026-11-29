@@ -322,6 +322,8 @@ export type SubtitleSyncProblem =
   | 'not-enough-audio'
   /** Not enough dialogue in the stretch listened to, or no shift stood out. */
   | 'not-enough-talking'
+  /** Another subtitle was picked while auto sync listened; nothing applied. */
+  | 'subtitle-changed'
 
 export type SubtitleSyncOutcome =
   | {
@@ -361,6 +363,11 @@ export type PlayerCommand =
   /** Manual subtitle timing offset in seconds — the thing VLC users fix in two
    *  keypresses and the old <track>-based pipeline had no way to express. */
   | { type: 'set-subtitle-delay'; seconds: number }
+  /** Moves the subtitle timing by `seconds` from wherever it is now. Relative,
+   *  not absolute, so presses quicker than the observed value comes back
+   *  each count: an absolute value worked out from a stale reading made
+   *  three fast presses land as one. */
+  | { type: 'nudge-subtitle-delay'; seconds: number }
   /** The same correction for audio, which a badly muxed release needs just as
    *  often and in the opposite direction. */
   | { type: 'set-audio-delay'; seconds: number }

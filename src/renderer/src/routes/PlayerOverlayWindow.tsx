@@ -145,7 +145,8 @@ const SUBTITLE_SYNC_PROBLEMS: Record<SubtitleSyncProblem, string> = {
   'not-enough-audio':
     'Not enough of the film around here has downloaded yet. Try again in a minute.',
   'not-enough-talking':
-    'Could not hear enough talking in the last few minutes. Try again after a scene with dialogue.'
+    'Could not hear enough talking in the last few minutes. Try again after a scene with dialogue.',
+  'subtitle-changed': 'The subtitle changed while listening. Press Auto sync again for this one.'
 }
 
 function subtitleSyncMessage(outcome: SubtitleSyncOutcome): string {
@@ -1477,10 +1478,9 @@ function PlayerControls() {
 
   const nudgeSubtitleDelay = useCallback(
     (deltaSeconds: number) => {
-      const next = Math.round((subtitleDelay + deltaSeconds) * 100) / 100
-      void command({ type: 'set-subtitle-delay', seconds: next })
+      void command({ type: 'nudge-subtitle-delay', seconds: deltaSeconds })
     },
-    [subtitleDelay, command]
+    [command]
   )
 
   const autoSyncSubtitles = useCallback(async () => {
