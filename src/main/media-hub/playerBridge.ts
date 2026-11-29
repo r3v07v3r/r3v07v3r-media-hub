@@ -1734,11 +1734,20 @@ async function autoSyncSubtitles(): Promise<SubtitleSyncOutcome> {
   if (!alignment || !isTrustworthyAlignment(alignment)) {
     return { ok: false, problem: 'not-enough-talking' }
   }
+  // The hidden mpv heard the soundtrack as it is in the file; the person
+  // hears it shifted by the audio delay they set (positive: later). The
+  // lines have to follow the dialogue they hear, so the shift is added.
+  const audioDelay = await player.get<number>('audio-delay').catch(() => 0)
+  const delay = clamp(
+    alignment.delay + (Number.isFinite(audioDelay) ? audioDelay : 0),
+    -SUBTITLE_DELAY_LIMIT,
+    SUBTITLE_DELAY_LIMIT
+  )
   await player.set('sub-speed', alignment.speed)
-  await player.set('sub-delay', clamp(alignment.delay, -SUBTITLE_DELAY_LIMIT, SUBTITLE_DELAY_LIMIT))
+  await player.set('sub-delay', delay)
   return {
     ok: true,
-    delay: alignment.delay,
+    delay,
     speed: alignment.speed,
     linesHeard: alignment.linesHeard
   }
