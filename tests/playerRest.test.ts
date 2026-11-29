@@ -205,6 +205,38 @@ async function main(): Promise<void> {
     assert.equal(rest.stage, 'awake', `${stageName} recorded a stage for a replaced title`)
   }
 
+  // The same for a wake: a stop or a new title during the reopen is told.
+  {
+    let release: () => void = () => {}
+    const seen: boolean[] = []
+    const timers: Array<{ ms: number; fn: () => void }> = []
+    const rest = createPlayerRest({
+      canRest: () => true,
+      trim: async () => {},
+      untrim: async () => {},
+      hibernate: async () => {},
+      wake: async (isCurrent) => {
+        seen.push(isCurrent())
+        await new Promise<void>((resolve) => (release = resolve))
+        seen.push(isCurrent())
+      },
+      setTimer: (fn, ms) => {
+        timers.push({ ms, fn })
+        return timers.length
+      },
+      clearTimer: () => {}
+    })
+    rest.notePaused(true)
+    rest.noteAway(true)
+    timers.find((t) => t.ms === HIBERNATE_AFTER_MS)!.fn()
+    const waking = rest.ensureAwake()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    rest.reset()
+    release()
+    await waking
+    assert.deepEqual(seen, [true, false])
+  }
+
   // A failed step is logged and leaves the stage where it was.
   {
     const logged: string[] = []

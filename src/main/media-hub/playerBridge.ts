@@ -337,7 +337,10 @@ async function hibernatePlayer(isCurrent: () => boolean): Promise<void> {
   await player.stopFile()
 }
 
-async function wakePlayer(): Promise<void> {
+/** `isCurrent` as for hibernatePlayer: false once the title is stopped or
+ *  replaced, asked before each change below, since none of them may land on
+ *  whatever comes next. */
+async function wakePlayer(isCurrent: () => boolean): Promise<void> {
   const saved = hibernated
   hibernated = null
   if (!saved) return
@@ -361,8 +364,12 @@ async function wakePlayer(): Promise<void> {
     firstFrame.catch(() => {})
     await player.loadFile(saved.url, {
       ...loadOptionsOf(saved.options),
-      startSeconds: saved.position
+      startSeconds: saved.position,
+      proceed: isCurrent
     })
+    // Stopped or replaced while opening: the tracks below were the old
+    // title's, and a stop needs no picture to wait for.
+    if (!isCurrent()) return
     for (const file of saved.externalSubtitles) {
       await player.command('sub-add', file, 'auto').catch(() => {})
     }
@@ -372,7 +379,7 @@ async function wakePlayer(): Promise<void> {
     await firstFrame.catch(() => {})
   } catch (error) {
     logError('media-hub:player', error)
-    queuePatch({ error: 'The title could not be reopened' }, true)
+    if (isCurrent()) queuePatch({ error: 'The title could not be reopened' }, true)
   } finally {
     clearFrame()
   }

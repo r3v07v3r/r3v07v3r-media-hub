@@ -710,7 +710,7 @@ export class MpvPlayer {
    */
   async loadFile(
     url: string,
-    { startSeconds, audioLanguage, subtitleLanguage, videoScaling }: LoadFileOptions = {}
+    { startSeconds, audioLanguage, subtitleLanguage, videoScaling, proceed }: LoadFileOptions = {}
   ): Promise<void> {
     // Defense in depth immediately before the load — see assertPlayableUrl.
     assertPlayableUrl(url)
@@ -737,6 +737,10 @@ export class MpvPlayer {
     // mpv 0.38+, and the Android build's libmpv is not this binary.)
     const startsPartway = Number.isFinite(startSeconds) && (startSeconds as number) > 0
     if (startsPartway) await this.set('start', String(startSeconds))
+    if (proceed && !proceed()) {
+      if (startsPartway) await this.set('start', 'none').catch(() => {})
+      return
+    }
     const loaded = this.once('file-loaded', 60000)
     // If `loadfile` itself is refused, `loaded` is never awaited below and
     // rejects on its own later; this keeps that from being an unhandled
@@ -907,6 +911,11 @@ export interface LoadFileOptions {
    *  the setting takes effect on the next title instead of needing a restart —
    *  mpv's scaler properties are all runtime-settable. */
   videoScaling?: VideoScalingPreset
+  /** Asked once more right before `loadfile` is sent, in the same turn as
+   *  the send. False abandons the open without touching the player: a
+   *  reopen (playerBridge's wake from rest) whose title was stopped or
+   *  replaced during the writes above must not load it again. */
+  proceed?: () => boolean
 }
 
 /**

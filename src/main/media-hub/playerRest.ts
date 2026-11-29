@@ -47,7 +47,9 @@ export interface PlayerRestDeps {
   trim(isCurrent: () => boolean): Promise<void>
   untrim(): Promise<void>
   hibernate(isCurrent: () => boolean): Promise<void>
-  wake(): Promise<void>
+  /** Takes `isCurrent` for the same reason: a stop or a new title during the
+   *  reopen must not be answered by loading the old title again. */
+  wake(isCurrent: () => boolean): Promise<void>
   log?(message: string): void
   setTimer?(fn: () => void, ms: number): unknown
   clearTimer?(handle: unknown): void
@@ -135,7 +137,8 @@ export function createPlayerRest(deps: PlayerRestDeps): PlayerRest {
         log('player awake: buffers restored')
       } else if (stage === 'hibernated') {
         stage = 'awake'
-        await deps.wake()
+        const owner = generation
+        await deps.wake(() => owner === generation)
         log('player awake: file reloaded')
       }
     })
