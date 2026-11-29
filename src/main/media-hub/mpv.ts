@@ -814,18 +814,32 @@ export class MpvPlayer {
    *   - So the exact seek back to the saved position is what keeps the
    *     picture, and the place, unchanged.
    * The pause is untouched throughout.
+   *
+   * `isCurrent` turns false when the title is stopped or replaced while
+   * this runs. It is asked before each step that acts on the file: a seek
+   * to the OLD title's position landing on the new one would be the worst
+   * of them. A trim abandoned part-way puts the limits back, since nothing
+   * else will.
    */
-  async trimBuffers(): Promise<void> {
+  async trimBuffers(isCurrent: () => boolean = () => true): Promise<void> {
     if (!this.socket) return
     const position = await this.get<number>('time-pos').catch(() => undefined)
+    if (!isCurrent()) return
     await this.set('demuxer-readahead-secs', 5)
     await this.set('cache-secs', 5)
     await this.set('demuxer-max-bytes', '32MiB')
     await this.set('demuxer-max-back-bytes', '0')
+    if (!isCurrent()) {
+      await this.restoreBuffers()
+      return
+    }
     await this.command('drop-buffers')
-    if (typeof position === 'number' && Number.isFinite(position)) {
+    if (typeof position === 'number' && Number.isFinite(position) && isCurrent()) {
       await this.command('seek', position, 'absolute+exact')
     }
+    // Replaced during those last two: the new title must not inherit the
+    // lowered limits, and its session never saw this trim to undo it.
+    if (!isCurrent()) await this.restoreBuffers()
   }
 
   /** Puts back the limits trimBuffers lowered. The demuxer refills on its own

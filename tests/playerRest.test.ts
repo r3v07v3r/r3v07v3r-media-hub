@@ -171,6 +171,40 @@ async function main(): Promise<void> {
     assert.equal(rest.stage, 'awake')
   }
 
+  // A title replaced WHILE a step is running: reset cannot stop the step, so
+  // the step is told (isCurrent turns false) and its result is not recorded.
+  for (const stageName of ['trim', 'hibernate'] as const) {
+    let release: () => void = () => {}
+    const seen: boolean[] = []
+    const step = async (isCurrent: () => boolean) => {
+      seen.push(isCurrent())
+      await new Promise<void>((resolve) => (release = resolve))
+      seen.push(isCurrent())
+    }
+    const timers: Array<{ ms: number; fn: () => void }> = []
+    const rest = createPlayerRest({
+      canRest: () => true,
+      trim: stageName === 'trim' ? step : async () => {},
+      untrim: async () => {},
+      hibernate: stageName === 'hibernate' ? step : async () => {},
+      wake: async () => {},
+      setTimer: (fn, ms) => {
+        timers.push({ ms, fn })
+        return timers.length
+      },
+      clearTimer: () => {}
+    })
+    rest.notePaused(true)
+    rest.noteAway(true)
+    timers.find((t) => t.ms === (stageName === 'trim' ? TRIM_AFTER_MS : HIBERNATE_AFTER_MS))!.fn()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    rest.reset()
+    release()
+    await rest.ensureAwake()
+    assert.deepEqual(seen, [true, false], `${stageName} was not told it had been replaced`)
+    assert.equal(rest.stage, 'awake', `${stageName} recorded a stage for a replaced title`)
+  }
+
   // A failed step is logged and leaves the stage where it was.
   {
     const logged: string[] = []

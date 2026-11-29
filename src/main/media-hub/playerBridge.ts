@@ -257,7 +257,7 @@ const rest = createPlayerRest({
     !heldLoad &&
     !platformCapabilities().hostPlayer &&
     !restBlocked(),
-  trim: () => player.trimBuffers(),
+  trim: (isCurrent) => player.trimBuffers(isCurrent),
   untrim: () => player.restoreBuffers(),
   hibernate: hibernatePlayer,
   wake: wakePlayer,
@@ -297,7 +297,14 @@ async function captureRestingFrame(): Promise<string | null> {
   }
 }
 
-async function hibernatePlayer(): Promise<void> {
+/**
+ * `isCurrent` turns false when the title is stopped or replaced while this
+ * runs (see playerRest's reset). The reads and the screenshot below take a
+ * moment, so it is asked again right before anything is changed: without
+ * that, a hibernate that started on the outgoing title would unload the one
+ * that replaced it.
+ */
+async function hibernatePlayer(isCurrent: () => boolean): Promise<void> {
   const load = lastLoad
   if (!load) return
   const [aid, sid, trackList] = await Promise.all([
@@ -310,7 +317,11 @@ async function hibernatePlayer(): Promise<void> {
     .filter((track) => track.type === 'sub' && track.external === true)
     .map((track) => String(track['external-filename'] ?? ''))
     .filter(Boolean)
-  restingFrame = await captureRestingFrame()
+  const frame = await captureRestingFrame()
+  // Checked and acted on in the same turn: endRest runs synchronously at the
+  // start of every stop and every new title, so nothing can slip between.
+  if (!isCurrent()) return
+  restingFrame = frame
   hibernated = {
     url: load.url,
     options: load.options,

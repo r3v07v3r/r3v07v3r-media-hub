@@ -40,9 +40,13 @@ export interface PlayerRestDeps {
   /** Whether a rest may begin right now: a title loaded and nothing that
    *  needs the player live. Asked as each stage is due. */
   canRest(): boolean
-  trim(): Promise<void>
+  /** The two rest steps take `isCurrent`, which turns false the moment
+   *  reset() is called. reset() cannot stop a step already running, so each
+   *  step asks it before every change it makes to the player: a step that
+   *  started on the outgoing title must not act on the one replacing it. */
+  trim(isCurrent: () => boolean): Promise<void>
   untrim(): Promise<void>
-  hibernate(): Promise<void>
+  hibernate(isCurrent: () => boolean): Promise<void>
   wake(): Promise<void>
   log?(message: string): void
   setTimer?(fn: () => void, ms: number): unknown
@@ -98,12 +102,18 @@ export function createPlayerRest(deps: PlayerRestDeps): PlayerRest {
       // Re-checked on the chain: the window may have come back, or the title
       // started playing, between the timer firing and this turn.
       if (!away || !paused || !deps.canRest()) return
+      const owner = generation
+      const isCurrent = (): boolean => owner === generation
       if (target === 'trimmed' && stage === 'awake') {
-        await deps.trim()
+        await deps.trim(isCurrent)
+        // A reset during the step already put the stage back to awake; the
+        // step's result belongs to a title that is gone.
+        if (!isCurrent()) return
         stage = 'trimmed'
         log('player resting: buffers trimmed')
       } else if (target === 'hibernated' && stage !== 'hibernated') {
-        await deps.hibernate()
+        await deps.hibernate(isCurrent)
+        if (!isCurrent()) return
         stage = 'hibernated'
         log('player resting: file unloaded')
       }
