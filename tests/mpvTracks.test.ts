@@ -294,6 +294,16 @@ async function main(): Promise<void> {
     }
   })
 
+  // `start` is player-wide and survives `loadfile`: left at 90, the next title
+  // loaded from the beginning would open 90 seconds in.
+  await checkAsync('loadFile clears start again once a partway load is over', async () => {
+    const fake = fakePlayer()
+    const finish = startLoad(fake, { startSeconds: 90 })
+    await settle()
+    await finish()
+    assert.deepEqual(writesFor(fake.sent, 'start'), ['90', 'none'])
+  })
+
   await checkAsync('loadFile omits start entirely when there is nowhere to resume', async () => {
     for (const options of [{}, { startSeconds: 0 }, { startSeconds: Number.NaN }]) {
       const fake = fakePlayer()

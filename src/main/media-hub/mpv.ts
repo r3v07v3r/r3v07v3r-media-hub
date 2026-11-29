@@ -720,9 +720,16 @@ export class MpvPlayer {
     // all. (mpv agrees it is a string: `get_property start` returns "120", not
     // 120.) Skipping the write entirely at 0 also avoids setting an option that
     // says nothing — the default is already "play from the beginning".
-    if (Number.isFinite(startSeconds) && (startSeconds as number) > 0) {
-      await this.set('start', String(startSeconds))
-    }
+    //
+    // It is a player-wide option, not a per-file one, so it is cleared again
+    // once this load is over (see the finally below): left set, it carried
+    // into the next title, which opened at wherever a reload had last
+    // restarted one (the error retry, a hang recovery, a wake from rest).
+    // Measured: start=120, then a load with no write, opened at 120 too.
+    // (loadfile's per-file options would avoid the global entirely, but need
+    // mpv 0.38+, and the Android build's libmpv is not this binary.)
+    const startsPartway = Number.isFinite(startSeconds) && (startSeconds as number) > 0
+    if (startsPartway) await this.set('start', String(startSeconds))
     const loaded = this.once('file-loaded', 60000)
     // If `loadfile` itself is refused, `loaded` is never awaited below and
     // rejects on its own later; this keeps that from being an unhandled
@@ -736,6 +743,8 @@ export class MpvPlayer {
       await loaded
     } finally {
       this.loading = false
+      // "none" is mpv's own "from the beginning". The open has already read it.
+      if (startsPartway) await this.set('start', 'none').catch(() => {})
     }
     // AFTER the load, not before: --reset-on-next-file (see the launch
     // arguments) puts the scalers back to mpv's defaults as each file
