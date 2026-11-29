@@ -276,6 +276,9 @@ function PlayerControls() {
   const [subtitleLinePicker, setSubtitleLinePicker] = useState<{
     key: string
     lines: SubtitleLineChoice[] | null
+    /** The track the lines came from — sent back with the line chosen, so
+     *  main refuses it if another subtitle is on by then. */
+    track: string
     problem: string | null
     at: number
   } | null>(null)
@@ -1509,18 +1512,24 @@ function PlayerControls() {
     }
   }, [command, mediaKey])
 
+  // The line list belongs to one title AND one subtitle track: picking or
+  // downloading another subtitle puts a different key here, which hides the
+  // old list, so none of its lines can be clicked onto the new one.
+  const linePickerKey = `${mediaKey}|${state.subtitleOrdinal ?? -1}`
+
   const toggleSubtitleLinePicker = useCallback(async () => {
-    if (subtitleLinePicker?.key === mediaKey) {
+    if (subtitleLinePicker?.key === linePickerKey) {
       setSubtitleLinePicker(null)
       return
     }
-    const key = mediaKey
-    setSubtitleLinePicker({ key, lines: null, problem: null, at: timePos })
+    const key = linePickerKey
+    setSubtitleLinePicker({ key, lines: null, track: '', problem: null, at: timePos })
     try {
       const result = await command({ type: 'subtitle-lines' })
       setSubtitleLinePicker({
         key,
         lines: result?.subtitleLines ?? null,
+        track: result?.subtitleLinesTrack ?? '',
         problem: result?.subtitleLinesProblem
           ? SUBTITLE_SYNC_PROBLEMS[result.subtitleLinesProblem]
           : result?.subtitleLines?.length
@@ -1532,24 +1541,29 @@ function PlayerControls() {
       setSubtitleLinePicker({
         key,
         lines: null,
+        track: '',
         problem: error instanceof Error ? error.message : 'Could not read the lines.',
         at: timePos
       })
     }
-  }, [command, mediaKey, subtitleLinePicker, timePos])
+  }, [command, linePickerKey, subtitleLinePicker, timePos])
 
   const syncSubtitleToLine = useCallback(
-    (line: SubtitleLineChoice) => {
+    async (line: SubtitleLineChoice, track: string) => {
+      const key = mediaKey
       setSubtitleLinePicker(null)
-      setSubtitleSync({ key: mediaKey, phase: 'done', message: 'Synced to that line.' })
-      void command({ type: 'sync-subtitle-to-line', start: line.start })
+      // `command` reports a refusal (another subtitle on by now) itself, and
+      // answers undefined for it.
+      const result = await command({ type: 'sync-subtitle-to-line', start: line.start, track })
+      if (result) setSubtitleSync({ key, phase: 'done', message: 'Synced to that line.' })
     },
     [command, mediaKey]
   )
 
   // The list opens on the line nearest the playhead rather than at the top
   // of three minutes of dialogue.
-  const linePickerLines = subtitleLinePicker?.key === mediaKey ? subtitleLinePicker.lines : null
+  const linePickerLines =
+    subtitleLinePicker?.key === linePickerKey ? subtitleLinePicker.lines : null
   useEffect(() => {
     if (linePickerLines?.length) nearestLineRef.current?.scrollIntoView({ block: 'center' })
   }, [linePickerLines])
@@ -2209,10 +2223,12 @@ function PlayerControls() {
                   <button
                     type="button"
                     className={styles.nudgeReset}
-                    aria-expanded={subtitleLinePicker?.key === mediaKey}
+                    aria-expanded={subtitleLinePicker?.key === linePickerKey}
                     onClick={() => void toggleSubtitleLinePicker()}
                   >
-                    {subtitleLinePicker?.key === mediaKey ? 'Close line list' : 'Sync to a line…'}
+                    {subtitleLinePicker?.key === linePickerKey
+                      ? 'Close line list'
+                      : 'Sync to a line…'}
                   </button>
                   <button
                     type="button"
@@ -2228,7 +2244,7 @@ function PlayerControls() {
                     Reset
                   </button>
                 </div>
-                {subtitleLinePicker?.key === mediaKey && (
+                {subtitleLinePicker?.key === linePickerKey && (
                   <div className={styles.timingStatus}>
                     {subtitleLinePicker.problem ??
                       (subtitleLinePicker.lines
@@ -2236,38 +2252,39 @@ function PlayerControls() {
                         : 'Reading the lines…')}
                   </div>
                 )}
-                {subtitleLinePicker?.key === mediaKey && !!subtitleLinePicker.lines?.length && (
-                  <div className={styles.linePicker}>
-                    {(() => {
-                      const lines = subtitleLinePicker.lines ?? []
-                      const at = subtitleLinePicker.at
-                      let nearest = -1
-                      lines.forEach((line, index) => {
-                        if (
-                          nearest < 0 ||
-                          Math.abs(line.shownAt - at) < Math.abs(lines[nearest].shownAt - at)
-                        ) {
-                          nearest = index
-                        }
-                      })
-                      return lines.map((line, index) => (
-                        <button
-                          key={`${line.start}-${index}`}
-                          ref={index === nearest ? nearestLineRef : undefined}
-                          type="button"
-                          className={styles.lineChoice}
-                          title={line.text}
-                          onClick={() => syncSubtitleToLine(line)}
-                        >
-                          <span className={styles.lineChoiceTime}>
-                            {relativeLineTime(line.shownAt - at)}
-                          </span>
-                          <span className={styles.lineChoiceText}>{line.text}</span>
-                        </button>
-                      ))
-                    })()}
-                  </div>
-                )}
+                {subtitleLinePicker?.key === linePickerKey &&
+                  !!subtitleLinePicker.lines?.length && (
+                    <div className={styles.linePicker}>
+                      {(() => {
+                        const lines = subtitleLinePicker.lines ?? []
+                        const at = subtitleLinePicker.at
+                        let nearest = -1
+                        lines.forEach((line, index) => {
+                          if (
+                            nearest < 0 ||
+                            Math.abs(line.shownAt - at) < Math.abs(lines[nearest].shownAt - at)
+                          ) {
+                            nearest = index
+                          }
+                        })
+                        return lines.map((line, index) => (
+                          <button
+                            key={`${line.start}-${index}`}
+                            ref={index === nearest ? nearestLineRef : undefined}
+                            type="button"
+                            className={styles.lineChoice}
+                            title={line.text}
+                            onClick={() => void syncSubtitleToLine(line, subtitleLinePicker.track)}
+                          >
+                            <span className={styles.lineChoiceTime}>
+                              {relativeLineTime(line.shownAt - at)}
+                            </span>
+                            <span className={styles.lineChoiceText}>{line.text}</span>
+                          </button>
+                        ))
+                      })()}
+                    </div>
+                  )}
 
                 {/* How they LOOK, as opposed to which track and when. Four
                     controls, applied as one command: the four are a single

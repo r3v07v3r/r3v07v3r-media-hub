@@ -1258,6 +1258,7 @@ export async function startPlayerSession(
   delete sessionOptions.startSeconds
   delete sessionOptions.held
   lastLoad = { url, options: sessionOptions, retried: false }
+  subtitleTimingByTrack.clear()
   if (hangRecoveredUrl && hangRecoveredUrl !== url) hangRecoveredUrl = ''
   // The picture facts start empty for every title, not only after a full
   // stop: mpv is kept across consecutive titles, and a property the next
@@ -1367,6 +1368,7 @@ export async function stopPlayerSession(): Promise<void> {
   lastTimePos = 0
   lastDuration = 0
   lastLoad = null
+  subtitleTimingByTrack.clear()
   videoFacts = {}
   closePlayerOverlay()
   // `stop` destroys mpv's embedded child window (verified in the spike), which
@@ -1394,6 +1396,7 @@ export async function shutdownPlayer(): Promise<void> {
 export async function addSubtitleFileToPlayer(filePath: string): Promise<number> {
   if (!player.running) throw new Error('No title is currently playing.')
   await rest.ensureAwake()
+  await rememberSubtitleTiming()
   await player.command('sub-add', filePath, 'select')
   await resetSubtitleTiming()
   // Report which ordinal it landed on so the menu can mark it active
@@ -1567,6 +1570,43 @@ const LINE_REACTION_SECONDS = 0.4
 /** The file last read, so the line list does not re-read it on every open. */
 let cueCache: { file: string; mtimeMs: number; size: number; cues: SubtitleCue[] } | null = null
 
+/**
+ * The timing each subtitle track was left at in this title, keyed by
+ * subtitleTrackKey. mpv's sub-delay and sub-speed are player-wide, not per
+ * track, so without this a fit for a downloaded file (a 25 fps speed
+ * correction is ~150 s by the hour mark) landed on an embedded track the
+ * moment it was picked. Switching saves the old track's timing and puts back
+ * the new one's (or none). Cleared with each new title.
+ */
+const subtitleTimingByTrack = new Map<string, { delay: number; speed: number }>()
+
+function subtitleTrackKey(identity: { sid: number; file: string }): string {
+  return `${identity.sid}:${identity.file}`
+}
+
+/** Saves the timing of the track that is on, before it is switched away. */
+async function rememberSubtitleTiming(): Promise<void> {
+  const identity = await selectedSubtitleIdentity()
+  if (!identity) return
+  const [delay, speed] = await Promise.all([
+    player.get<number>('sub-delay').catch(() => undefined),
+    player.get<number>('sub-speed').catch(() => undefined)
+  ])
+  if (typeof delay === 'number' && typeof speed === 'number') {
+    subtitleTimingByTrack.set(subtitleTrackKey(identity), { delay, speed })
+  }
+}
+
+/** Puts back the timing saved for the track now on, or none. Off leaves the
+ *  timing alone: there is nothing on screen for it to apply to. */
+async function restoreSubtitleTiming(): Promise<void> {
+  const identity = await selectedSubtitleIdentity()
+  if (!identity) return
+  const saved = subtitleTimingByTrack.get(subtitleTrackKey(identity)) ?? { delay: 0, speed: 1 }
+  await player.set('sub-speed', saved.speed).catch(() => {})
+  await player.set('sub-delay', saved.delay).catch(() => {})
+}
+
 /** A new subtitle file has its own timing: whatever was fitted to the last
  *  one (by hand or by auto sync) does not carry over to it. */
 async function resetSubtitleTiming(): Promise<void> {
@@ -1708,6 +1748,7 @@ async function autoSyncSubtitles(): Promise<SubtitleSyncOutcome> {
  *  line". Wide either way, since the point is that the timing is off. */
 async function subtitleLines(): Promise<{
   subtitleLines?: SubtitleLineChoice[]
+  subtitleLinesTrack?: string
   subtitleLinesProblem?: SubtitleSyncProblem
 }> {
   const selected = await selectedSubtitleCues()
@@ -1724,12 +1765,19 @@ async function subtitleLines(): Promise<{
       start: cue.start,
       shownAt: speed * cue.start + delay,
       text: cue.text
-    }))
+    })),
+    subtitleLinesTrack: subtitleTrackKey(selected)
   }
 }
 
-/** Sets the delay so the line timed `start` in the file is shown now. */
-async function syncSubtitleToLine(start: number): Promise<void> {
+/** Sets the delay so the line timed `start` in the file is shown now —
+ *  only while the track the line came from (`track`, from subtitleLines) is
+ *  still the one on, since a line's time means nothing for another file. */
+async function syncSubtitleToLine(start: number, track: string): Promise<void> {
+  const identity = await selectedSubtitleIdentity()
+  if (!identity || subtitleTrackKey(identity) !== track) {
+    throw new Error('The subtitle changed. Open the line list again.')
+  }
   const [timePos, speed] = await Promise.all([
     player.get<number>('time-pos'),
     player.get<number>('sub-speed').catch(() => 1)
@@ -1786,7 +1834,9 @@ async function runCommand(command: PlayerCommand): Promise<PlayerCommandOutcome>
       return
     case 'set-subtitle-track':
       noteSubtitleChoice()
+      await rememberSubtitleTiming()
       await player.set('sid', mpvTrackIdForOrdinal(Number(command.ordinal)))
+      await restoreSubtitleTiming()
       return
     case 'set-volume': {
       const volume = Number(command.volume)
@@ -1814,6 +1864,7 @@ async function runCommand(command: PlayerCommand): Promise<PlayerCommandOutcome>
       const root = path.resolve(subtitleCacheRoot())
       const withinRoot = resolved === root || resolved.startsWith(root + path.sep)
       if (!withinRoot) throw new Error('Refusing to load a subtitle from outside the cache.')
+      await rememberSubtitleTiming()
       await player.command('sub-add', resolved, 'select')
       await resetSubtitleTiming()
       return
@@ -1848,7 +1899,7 @@ async function runCommand(command: PlayerCommand): Promise<PlayerCommandOutcome>
     case 'sync-subtitle-to-line': {
       const start = Number(command.start)
       if (!Number.isFinite(start) || start < 0) throw new Error('Invalid subtitle line.')
-      await syncSubtitleToLine(start)
+      await syncSubtitleToLine(start, String(command.track))
       return
     }
     case 'set-audio-delay': {

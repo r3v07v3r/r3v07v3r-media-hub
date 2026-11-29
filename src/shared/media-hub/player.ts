@@ -304,6 +304,8 @@ export interface PlayerCommandResult {
   subtitleSync?: SubtitleSyncOutcome
   /** subtitle-lines' answer: the lines, or why there are none to offer. */
   subtitleLines?: SubtitleLineChoice[]
+  /** Which track the lines came from, to hand back with the line chosen. */
+  subtitleLinesTrack?: string
   subtitleLinesProblem?: SubtitleSyncProblem
 }
 
@@ -438,7 +440,7 @@ export type PlayerCommand =
   | { type: 'subtitle-lines' }
   /** "This line was just said": sets the delay so the line timed `start`
    *  in the file is shown now (less a moment for the reaction). */
-  | { type: 'sync-subtitle-to-line'; start: number }
+  | { type: 'sync-subtitle-to-line'; start: number; track: string }
   /** Timing back to the file's own: no delay, no speed correction. */
   | { type: 'reset-subtitle-timing' }
 
