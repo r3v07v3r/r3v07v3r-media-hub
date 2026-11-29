@@ -2140,7 +2140,19 @@ export function registerPlayerIpc(options: RegisterPlayerIpcOptions): void {
  *  "unchanged". */
 async function currentState(): Promise<PlayerStatePatch> {
   if (!player.running) return {}
-  const [timePos, duration, paused, volume, speed, aid, sid, cache] = await Promise.all([
+  const [
+    timePos,
+    duration,
+    paused,
+    volume,
+    speed,
+    aid,
+    sid,
+    cache,
+    audioDelay,
+    subtitleDelay,
+    subtitleSpeed
+  ] = await Promise.all([
     player.get<number>('time-pos').catch(() => undefined),
     player.get<number>('duration').catch(() => undefined),
     player.get<boolean>('pause').catch(() => undefined),
@@ -2148,7 +2160,13 @@ async function currentState(): Promise<PlayerStatePatch> {
     player.get<number>('speed').catch(() => undefined),
     player.get('aid').catch(() => undefined),
     player.get('sid').catch(() => undefined),
-    player.get<number>('demuxer-cache-duration').catch(() => undefined)
+    player.get<number>('demuxer-cache-duration').catch(() => undefined),
+    // The timing too: an overlay reloaded after a crash otherwise reads
+    // "On time" over a delay mpv is still applying, since the observers only
+    // report the next change.
+    player.get<number>('audio-delay').catch(() => undefined),
+    player.get<number>('sub-delay').catch(() => undefined),
+    player.get<number>('sub-speed').catch(() => undefined)
   ])
   const patch: PlayerStatePatch = {}
   if (typeof timePos === 'number') patch.timePos = timePos
@@ -2159,6 +2177,9 @@ async function currentState(): Promise<PlayerStatePatch> {
   if (aid !== undefined) patch.audioOrdinal = ordinalForMpvTrackId(aid)
   if (sid !== undefined) patch.subtitleOrdinal = ordinalForMpvTrackId(sid)
   if (typeof cache === 'number') patch.cacheAheadSeconds = cache
+  if (typeof audioDelay === 'number') patch.audioDelay = audioDelay
+  if (typeof subtitleDelay === 'number') patch.subtitleDelay = subtitleDelay
+  if (typeof subtitleSpeed === 'number') patch.subtitleSpeed = subtitleSpeed
   Object.assign(patch, picturePatch(pictureSettings))
   // Read from this module, not from mpv: applyFitMode is the only writer of
   // either underlying property, so this value is the authority on which of the
