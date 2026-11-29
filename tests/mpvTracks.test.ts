@@ -294,6 +294,31 @@ async function main(): Promise<void> {
     }
   })
 
+  // `start` is player-wide and survives `loadfile`: left at 90, the next title
+  // loaded from the beginning would open 90 seconds in.
+  await checkAsync('loadFile clears start again once a partway load is over', async () => {
+    const fake = fakePlayer()
+    const finish = startLoad(fake, { startSeconds: 90 })
+    await settle()
+    await finish()
+    assert.deepEqual(writesFor(fake.sent, 'start'), ['90', 'none'])
+  })
+
+  // A reopen whose title was stopped or replaced while its options were being
+  // written: no `loadfile`, and the start it wrote is cleared again.
+  await checkAsync('loadFile sends nothing to open when proceed says no', async () => {
+    const fake = fakePlayer()
+    await fake.player.loadFile('https://example.com/a.mkv', {
+      startSeconds: 90,
+      proceed: () => false
+    })
+    const commands = fake.sent.map(
+      (line) => (JSON.parse(line) as { command: unknown[] }).command[0]
+    )
+    assert.ok(!commands.includes('loadfile'), `sent ${JSON.stringify(commands)}`)
+    assert.deepEqual(writesFor(fake.sent, 'start'), ['90', 'none'])
+  })
+
   await checkAsync('loadFile omits start entirely when there is nowhere to resume', async () => {
     for (const options of [{}, { startSeconds: 0 }, { startSeconds: Number.NaN }]) {
       const fake = fakePlayer()
@@ -485,20 +510,23 @@ async function main(): Promise<void> {
     assert.ok(killed())
   })
 
-  await checkAsync('a request that already timed out still counts while nothing follows', async () => {
-    // Past COMMAND_TIMEOUT_MS the pending entry is gone; the hang must not be.
-    const { player, killed } = silentPlayer()
-    const inner = player as unknown as {
-      lastTimedOut: { sentAt: number; timedOutAt: number; description: string } | null
-      lastMessageAt: number
+  await checkAsync(
+    'a request that already timed out still counts while nothing follows',
+    async () => {
+      // Past COMMAND_TIMEOUT_MS the pending entry is gone; the hang must not be.
+      const { player, killed } = silentPlayer()
+      const inner = player as unknown as {
+        lastTimedOut: { sentAt: number; timedOutAt: number; description: string } | null
+        lastMessageAt: number
+      }
+      const now = Date.now()
+      inner.lastMessageAt = now + 6_000
+      inner.lastTimedOut = { sentAt: now, timedOutAt: now + 15_000, description: 'stop' }
+      assert.strictEqual(player.checkForHang(now + 20_000), true)
+      await settle()
+      assert.ok(killed())
     }
-    const now = Date.now()
-    inner.lastMessageAt = now + 6_000
-    inner.lastTimedOut = { sentAt: now, timedOutAt: now + 15_000, description: 'stop' }
-    assert.strictEqual(player.checkForHang(now + 20_000), true)
-    await settle()
-    assert.ok(killed())
-  })
+  )
 
   await checkAsync('a respawn starts with no handlers from the last process', async () => {
     const { player } = silentPlayer()

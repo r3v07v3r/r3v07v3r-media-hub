@@ -1456,6 +1456,13 @@ function PlayerControls() {
       onClick={handleSurfaceClick}
       onDoubleClick={handleSurfaceDoubleClick}
     >
+      {/* The paused frame, while the player rests with its file unloaded
+          (main's playerRest.ts) and while it reopens. Drawn first, so every
+          control sits on top of it, and inert, so a click still reaches the
+          surface's play/pause like it would over the video. */}
+      {state.restingFrame && (
+        <img className={styles.restingFrame} src={state.restingFrame} alt="" aria-hidden />
+      )}
       <PlayerSessionRail open={roomRailOpen} onClose={() => setRoomRailOpen(false)} />
 
       {/* Where am I in the show — season/episode and the episode's name,
