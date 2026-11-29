@@ -260,6 +260,9 @@ function bufferProfileFor(bufferSeconds: number | undefined): {
   return BUFFER_PROFILES[Number(bufferSeconds)] ?? BUFFER_PROFILES[3]
 }
 
+/** The recent history kept behind the playhead, so a short seek back is instant. */
+const DEMUXER_BACK_BYTES = '128MiB'
+
 const COMMAND_TIMEOUT_MS = 15000
 
 /**
@@ -315,6 +318,9 @@ export class MpvPlayer {
   private hangTimer: NodeJS.Timeout | null = null
   /** The most recent request that gave up waiting — see checkForHang. */
   private lastTimedOut: { sentAt: number; timedOutAt: number; description: string } | null = null
+  /** The buffer limits this process was launched with — what restoreBuffers
+   *  puts back after trimBuffers. */
+  private profile = bufferProfileFor(undefined)
 
   get running(): boolean {
     return Boolean(this.child && !this.child.killed && this.socket)
@@ -332,6 +338,7 @@ export class MpvPlayer {
 
     const { wid, bufferSeconds, onLog, onHung, spawnImpl = spawn } = options
     const profile = bufferProfileFor(bufferSeconds)
+    this.profile = profile
     this.onLog = onLog ?? (() => {})
     this.onHung = onHung ?? (() => {})
     this.pipeName = `r3-media-hub-mpv-${crypto.randomBytes(12).toString('hex')}`
@@ -439,7 +446,7 @@ export class MpvPlayer {
       `--demuxer-max-bytes=${profile.maxBytes}`,
       // Keeps recent history in memory so a short seek backwards is instant
       // rather than a re-read.
-      '--demuxer-max-back-bytes=128MiB',
+      `--demuxer-max-back-bytes=${DEMUXER_BACK_BYTES}`,
       // WINDOW DRAGGING OFF. A drag gesture must never translate the embedded
       // child inside its parent — and with dragging on, mpv treats a
       // left-press on the picture as the start of one.
@@ -789,6 +796,46 @@ export class MpvPlayer {
     ]) {
       await this.command('keybind', key, `script-message ${message}`).catch(() => {})
     }
+  }
+
+  /**
+   * Gives back most of the demuxer's memory while a title sits paused, and
+   * keeps the frame on screen exactly where it was. See playerRest.ts.
+   *
+   * Measured on a 22 Mbps 1080p file paused with the 3-second preset's
+   * limits: 535 MB private before, 272 MB after, and the full readahead back
+   * within two seconds of playing again. Each step is load-bearing:
+   *   - Lowering the limits alone frees NOTHING. mpv only applies them when
+   *     it next prunes, and it never discards bytes it has already read
+   *     ahead of the playhead.
+   *   - `drop-buffers` does discard them, but restarts the demuxer from
+   *     wherever its READER had got to, a whole readahead past the frame
+   *     being shown (seen: paused at 208 s, picture jumped to 270 s).
+   *   - So the exact seek back to the saved position is what keeps the
+   *     picture, and the place, unchanged.
+   * The pause is untouched throughout.
+   */
+  async trimBuffers(): Promise<void> {
+    if (!this.socket) return
+    const position = await this.get<number>('time-pos').catch(() => undefined)
+    await this.set('demuxer-readahead-secs', 5)
+    await this.set('cache-secs', 5)
+    await this.set('demuxer-max-bytes', '32MiB')
+    await this.set('demuxer-max-back-bytes', '0')
+    await this.command('drop-buffers')
+    if (typeof position === 'number' && Number.isFinite(position)) {
+      await this.command('seek', position, 'absolute+exact')
+    }
+  }
+
+  /** Puts back the limits trimBuffers lowered. The demuxer refills on its own
+   *  once playback moves again. */
+  async restoreBuffers(): Promise<void> {
+    if (!this.socket) return
+    await this.set('demuxer-readahead-secs', this.profile.readaheadSeconds)
+    await this.set('cache-secs', this.profile.readaheadSeconds)
+    await this.set('demuxer-max-bytes', this.profile.maxBytes)
+    await this.set('demuxer-max-back-bytes', DEMUXER_BACK_BYTES)
   }
 
   /** Unloads the current file, which is also what destroys mpv's embedded
