@@ -385,6 +385,18 @@ function EverythingSection({
     EVERYTHING_BATCH,
     initialVisibleCount
   )
+  // A restore depth that arrives after mount. The seed above is read once,
+  // which is enough when the grid's items are there on the first render; the
+  // Planned grid's are not — its list is read by id after the page mounts,
+  // and the arriving list resets the batch. Raised during render, so the
+  // tile is mounted in the same commit that lets the restore scroll to it.
+  const [seenInitialCount, setSeenInitialCount] = useState(initialVisibleCount)
+  if (seenInitialCount !== initialVisibleCount) {
+    setSeenInitialCount(initialVisibleCount)
+    if (initialVisibleCount != null && initialVisibleCount > visibleCount) {
+      setVisibleCount(initialVisibleCount)
+    }
+  }
   const itemsLengthRef = useRef(items.length)
   useEffect(() => {
     itemsLengthRef.current = items.length
@@ -1247,12 +1259,21 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
   // seeding an arbitrarily deep reveal batch for a restore that
   // useRestoreBrowsingOrigin correctly never runs.
   const restoreVisibleCount = useMemo(() => {
-    if (searchActive === false) return undefined
+    // Search and Planned are array-backed: every tile is already in
+    // browseItems, only not yet revealed. The index grid pages instead.
+    if (!searchActive && !filters.planned) return undefined
     if (!pendingRestore?.focusedItemId) return undefined
     if (`${location.pathname}${location.search}` !== pendingRestore.route) return undefined
     const idx = browseItems.findIndex((item) => item.id === pendingRestore.focusedItemId)
     return idx >= 0 ? Math.ceil((idx + 1) / EVERYTHING_BATCH) * EVERYTHING_BATCH : undefined
-  }, [searchActive, pendingRestore, browseItems, location.pathname, location.search])
+  }, [
+    searchActive,
+    filters.planned,
+    pendingRestore,
+    browseItems,
+    location.pathname,
+    location.search
+  ])
   // Backend-mode counterpart of restoreVisibleCount: a Back-restored
   // position may sit pages past the first sixty, so the hook pages
   // forward (bounded) until the focused tile exists for
@@ -1276,8 +1297,14 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
     !searchActive &&
     Boolean(pendingRestore?.focusedItemId) &&
     `${location.pathname}${location.search}` === pendingRestore?.route
-  const restoreEnsured = !restorePendingHere || ensuredFor === pendingRestore
+  // The Planned grid has no pages to walk: the whole list arrives in one
+  // read, and restoreVisibleCount reveals down to the tile once it has.
+  // Its restore waits for that read instead of the index's ensureItem.
+  const plannedLoading = planned.loading
+  const restoreEnsured =
+    !restorePendingHere || (filters.planned ? !plannedLoading : ensuredFor === pendingRestore)
   useEffect(() => {
+    if (filters.planned) return
     if (!restorePendingHere || browseLoading || !pendingRestore?.focusedItemId) return
     let cancelled = false
     void ensureItem(pendingRestore.focusedItemId).finally(() => {
@@ -1286,7 +1313,7 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
     return () => {
       cancelled = true
     }
-  }, [restorePendingHere, browseLoading, pendingRestore, ensureItem])
+  }, [filters.planned, restorePendingHere, browseLoading, pendingRestore, ensureItem])
   // What the page shows, for the side panel's hold: the grid and the shelves
   // drawn beside it, Popular included, since a title picked there and still
   // there after a filter change is still on the page. A search draws only
