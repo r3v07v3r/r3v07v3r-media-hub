@@ -255,6 +255,11 @@ export interface PlayerStatePatch {
   /** mpv's audio delay in seconds — observed rather than assumed, so the
    *  control shows what is actually applied after a title change resets it. */
   audioDelay?: number
+  /** mpv's sub-delay in seconds (positive: lines shown later), observed for
+   *  the same reason. */
+  subtitleDelay?: number
+  /** mpv's sub-speed: 1 unless auto sync found a frame-rate mix-up. */
+  subtitleSpeed?: number
   /** Current fit mode. Not observed off mpv like the rest of this patch:
    *  `keepaspect` and `panscan` are two properties describing one user-facing
    *  choice, and main is the side that knows which choice they add up to — so
@@ -295,6 +300,52 @@ export interface PlayerStatePatch {
 export interface PlayerCommandResult {
   ok: true
   path?: string
+  /** auto-sync-subtitles' answer. */
+  subtitleSync?: SubtitleSyncOutcome
+  /** subtitle-lines' answer: the lines, or why there are none to offer. */
+  subtitleLines?: SubtitleLineChoice[]
+  /** Which track the lines came from, to hand back with the line chosen. */
+  subtitleLinesTrack?: string
+  subtitleLinesProblem?: SubtitleSyncProblem
+}
+
+/** Why subtitle auto sync (or the line list) could not run. */
+export type SubtitleSyncProblem =
+  /** No subtitle track is on. */
+  | 'no-subtitle'
+  /** The track came inside the video file, so it is already timed for it —
+   *  and there is no file of lines to read. */
+  | 'embedded'
+  /** The track's file could not be read, or has no timed lines. */
+  | 'unreadable'
+  /** No audio track to listen to. */
+  | 'no-audio'
+  /** Too little of the film around the playhead is downloaded yet. */
+  | 'not-enough-audio'
+  /** Not enough dialogue in the stretch listened to, or no shift stood out. */
+  | 'not-enough-talking'
+  /** Another subtitle was picked while auto sync listened; nothing applied. */
+  | 'subtitle-changed'
+
+export type SubtitleSyncOutcome =
+  | {
+      ok: true
+      /** Applied as mpv's sub-delay: positive shows the lines later. */
+      delay: number
+      /** Applied as mpv's sub-speed: 1 unless the file was made for a copy
+       *  running at another frame rate. */
+      speed: number
+      /** Lines in the stretch listened to. */
+      linesHeard: number
+    }
+  | { ok: false; problem: SubtitleSyncProblem }
+
+/** One line offered by "Sync to a line". `start` is on the subtitle file's
+ *  own clock; `shownAt` is when it is shown now, after the current timing. */
+export interface SubtitleLineChoice {
+  start: number
+  shownAt: number
+  text: string
 }
 
 export type PlayerCommand =
@@ -314,6 +365,11 @@ export type PlayerCommand =
   /** Manual subtitle timing offset in seconds — the thing VLC users fix in two
    *  keypresses and the old <track>-based pipeline had no way to express. */
   | { type: 'set-subtitle-delay'; seconds: number }
+  /** Moves the subtitle timing by `seconds` from wherever it is now. Relative,
+   *  not absolute, so presses quicker than the observed value comes back
+   *  each count: an absolute value worked out from a stale reading made
+   *  three fast presses land as one. */
+  | { type: 'nudge-subtitle-delay'; seconds: number }
   /** The same correction for audio, which a badly muxed release needs just as
    *  often and in the opposite direction. */
   | { type: 'set-audio-delay'; seconds: number }
@@ -374,6 +430,19 @@ export type PlayerCommand =
    *  captureThumbnail) — a screenshot IS a request to save whatever is
    *  currently showing, where a preview is not allowed to move it. */
   | { type: 'screenshot' }
+  /** Listens to the last few minutes of the film around the playhead and
+   *  sets the subtitle delay (and speed, for a frame-rate mix-up) that lines
+   *  the selected downloaded subtitle up with the dialogue. See
+   *  main/media-hub/subtitleSync.ts. */
+  | { type: 'auto-sync-subtitles' }
+  /** The selected subtitle file's lines around the playhead, for "Sync to
+   *  a line". Answers `problem` instead when there is no file to read. */
+  | { type: 'subtitle-lines' }
+  /** "This line was just said": sets the delay so the line timed `start`
+   *  in the file is shown now (less a moment for the reaction). */
+  | { type: 'sync-subtitle-to-line'; start: number; track: string }
+  /** Timing back to the file's own: no delay, no speed correction. */
+  | { type: 'reset-subtitle-timing' }
 
 /**
  * Main -> overlay. An input that arrived at mpv's own window rather than the
