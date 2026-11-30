@@ -84,6 +84,12 @@ function watchState(media: MediaItem): 'watched' | 'planned' | null {
   return status === 'watched' || status === 'planned' ? status : null
 }
 
+/** Case- and accent-blind form of a title, for matching a typed search
+ *  against a list the page already holds. */
+function foldTitle(text: string): string {
+  return text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
+}
+
 function uniqueItems(items: MediaItem[]): MediaItem[] {
   const seen = new Set<string>()
   return items.filter((item) => {
@@ -1142,13 +1148,23 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
         : [],
     [filters, plannedOfKind]
   )
-  const searchResults = useMemo(
-    () =>
-      applyWatchStateFilters(categorySearch.results, filters).filter(
-        (item) => !filters.planned || myList.has(item.id)
-      ),
-    [categorySearch.results, filters, myList]
-  )
+  const searchQuery = categorySearch.query
+  const searchResults = useMemo(() => {
+    const found = applyWatchStateFilters(categorySearch.results, filters)
+    if (!filters.planned) return found
+    // Searching under Planned searches the list. The catalog search caps its
+    // local candidates, so a planned title ranked past that cap on a broad
+    // query is not in its answer at all; filtering that answer alone would
+    // say nothing matched. The planned titles whose names contain the query
+    // come first, then any planned hit the search found by other means
+    // (an alternative title).
+    const needle = foldTitle(searchQuery.trim())
+    const byName = applyWatchStateFilters(plannedOfKind, filters).filter(
+      (item) => needle && foldTitle(item.title).includes(needle)
+    )
+    const seen = new Set(byName.map((item) => item.id))
+    return [...byName, ...found.filter((item) => myList.has(item.id) && !seen.has(item.id))]
+  }, [categorySearch.results, searchQuery, filters, myList, plannedOfKind])
   // Two cases slice the loaded array instead of querying the index, the
   // way search mode already does:
   //  - the non-Electron preview, which has no bridge at all;
