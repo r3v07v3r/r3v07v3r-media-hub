@@ -1117,9 +1117,17 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
   // its count.
   // Asked for this kind's rows, so a title indexed under two kinds is on
   // both pages rather than whichever row a by-id dedupe kept.
-  // scanToken: a deep scan or household sync can add the index row for an
-  // id already on the list, and nothing else here would ask again.
-  const planned = usePlannedTitles(config.kind, scanToken)
+  // Re-read when the index grows (scanToken: a deep scan or household sync
+  // can add the row for an id already on the list) and when watch state
+  // changes (the adapter's identity, as useCatalogBrowse reloads on it):
+  // completion comes from the lookup's completedIds, which the adapter
+  // cannot recompute, so a history sync would leave stale Completed badges
+  // and Hide Completed membership. Counted, so the revision is a plain value.
+  const [adaptSeen, setAdaptSeen] = useState({ adapt: adaptCatalogItems, generation: 0 })
+  if (adaptSeen.adapt !== adaptCatalogItems) {
+    setAdaptSeen({ adapt: adaptCatalogItems, generation: adaptSeen.generation + 1 })
+  }
+  const planned = usePlannedTitles(config.kind, `${scanToken}:${adaptSeen.generation}`)
   const plannedOfKind = useMemo(
     () => planned.items.filter((item) => matchesCategoryKind(item, config.kind)),
     [planned.items, config.kind]
