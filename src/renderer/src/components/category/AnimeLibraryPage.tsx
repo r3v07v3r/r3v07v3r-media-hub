@@ -1117,7 +1117,9 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
   // its count.
   // Asked for this kind's rows, so a title indexed under two kinds is on
   // both pages rather than whichever row a by-id dedupe kept.
-  const planned = usePlannedTitles(config.kind)
+  // scanToken: a deep scan or household sync can add the index row for an
+  // id already on the list, and nothing else here would ask again.
+  const planned = usePlannedTitles(config.kind, scanToken)
   const plannedOfKind = useMemo(
     () => planned.items.filter((item) => matchesCategoryKind(item, config.kind)),
     [planned.items, config.kind]
