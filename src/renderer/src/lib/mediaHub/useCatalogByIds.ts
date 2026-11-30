@@ -92,7 +92,11 @@ export function useCatalogByIds(
             seen.add(item.id)
             return true
           }),
-          completedIds: result.completedIds
+          // A one-kind reader takes that kind's completion: an id can be
+          // complete under one kind-row and not the other.
+          completedIds: kind
+            ? (result.completedByKind?.[kind] ?? result.completedIds)
+            : result.completedIds
         })
       })
       .catch(() => {

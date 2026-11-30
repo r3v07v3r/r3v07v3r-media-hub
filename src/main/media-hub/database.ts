@@ -1058,7 +1058,11 @@ export interface MediaHubDatabase {
   indexByIds(
     ids: readonly string[],
     laterSeasons?: LaterSeasons
-  ): { items: CatalogItem[]; completedIds: string[] }
+  ): {
+    items: CatalogItem[]
+    completedIds: string[]
+    completedByKind: Partial<Record<MediaKind, string[]>>
+  }
   /** Which of these ids the index already holds for one kind — the
    *  deep-scan skip set. A cheap id-only projection rather than
    *  indexByIds because the caller wants membership, not rows. */
@@ -3336,6 +3340,7 @@ export function createDatabase(filename: string, defaultProfileId: string): Medi
       // — shows Trending by leaving that order alone.
       const ranked: { item: CatalogItem; rank: number }[] = []
       const completedIds: string[] = []
+      const completedByKind: Partial<Record<MediaKind, string[]>> = {}
       const ordered = (): CatalogItem[] =>
         ranked
           .sort(
@@ -3370,15 +3375,19 @@ export function createDatabase(filename: string, defaultProfileId: string): Medi
               item: indexRowToItem(row, String(row.kind) as MediaKind, splitGenres(row.genres)),
               rank: Number.isFinite(rank) ? rank : Number.MAX_SAFE_INTEGER
             })
-            if (rowCompleted(row, laterSeasons)) completedIds.push(String(row.id))
+            if (rowCompleted(row, laterSeasons)) {
+              completedIds.push(String(row.id))
+              const rowKind = String(row.kind) as MediaKind
+              ;(completedByKind[rowKind] ??= []).push(String(row.id))
+            }
           }
         }
-        return { items: ordered(), completedIds }
+        return { items: ordered(), completedIds, completedByKind }
       } catch (error) {
         // Same reasoning as indexQuery: an empty answer here renders as
         // "you have nothing tracked", which is a claim — log it.
         logError('catalog:index:by-ids', error)
-        return { items: ordered(), completedIds }
+        return { items: ordered(), completedIds, completedByKind }
       }
     },
 

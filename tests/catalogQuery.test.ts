@@ -951,6 +951,21 @@ check('indexByIds carries completion membership for its rows', () => {
   db.close()
 })
 
+check('indexByIds says per kind which row is complete', () => {
+  // One id, two kind-rows, different aired counts: one episode watched
+  // completes the one-episode row and not the two-episode one. completedIds
+  // (any row) says complete; a one-kind reader needs the per-kind answer.
+  const db = tempDb()
+  db.indexUpsert('series', [airedSeries('tt0005', 2)])
+  db.indexUpsert('anime', [{ ...airedSeries('tt0005', 1), type: 'anime' }])
+  db.markWatched({ id: 'tt0005', type: 'series', title: 'tt0005' }, { season: 1, episode: 1 })
+  const answer = db.indexByIds(['tt0005'])
+  assert.deepStrictEqual(answer.completedIds, ['tt0005'])
+  assert.deepStrictEqual(answer.completedByKind.anime, ['tt0005'])
+  assert.strictEqual(answer.completedByKind.series, undefined)
+  db.close()
+})
+
 check('indexUpsert reports success so bookmarks can trust it', () => {
   const db = tempDb()
   assert.strictEqual(db.indexUpsert('movie', [item('tt0001')]), true, 'a committed batch is true')

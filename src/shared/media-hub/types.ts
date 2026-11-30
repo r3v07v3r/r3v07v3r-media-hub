@@ -2226,6 +2226,11 @@ export interface CatalogFacets {
 export interface CatalogByIdsResult {
   items: CatalogItem[]
   completedIds: string[]
+  /** The same membership per kind-row. An id indexed under two kinds can
+   *  be complete as one and not the other (different aired counts), and
+   *  completedIds — any row complete — cannot tell them apart for a reader
+   *  that keeps one kind's row (the library page's Planned grid). */
+  completedByKind?: Partial<Record<MediaKind, string[]>>
 }
 
 /** catalog:search's answer when it is asked with `report: true`. Without
