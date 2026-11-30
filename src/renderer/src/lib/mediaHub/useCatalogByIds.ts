@@ -14,7 +14,7 @@
 // first row wins — the person tracked a title, not a kind.
 
 import { useEffect, useMemo, useState } from 'react'
-import type { CatalogItem } from '@shared/media-hub/types'
+import type { CatalogItem, MediaKind } from '@shared/media-hub/types'
 import type { MediaItem } from '@renderer/types'
 
 /** Joins/splits the id key. Unit separator, because ids are free text
@@ -30,7 +30,12 @@ export function useCatalogByIds(
    *  refetch when a kind settles, that early empty answer would stand
    *  until the ids themselves changed, and a full Planned list would
    *  render as an empty shelf. */
-  revision: unknown = null
+  revision: unknown = null,
+  /** Keep only rows of this kind, BEFORE the dedupe. A `tt` id indexed as
+   *  both a movie and a series is one title to a personal collection, but
+   *  a page for one kind wants that kind's row — deduping first could keep
+   *  the other one and drop the title from this page. */
+  kind?: MediaKind
 ): { items: MediaItem[]; loading: boolean; failed: boolean } {
   // A stable, sorted key so set identity churn (a fresh Set of the same
   // ids every render) never refetches, and a genuine membership change
@@ -82,6 +87,7 @@ export function useCatalogByIds(
         setRows({
           key: idsKey,
           items: result.items.filter((item) => {
+            if (kind && item.type !== kind) return false
             if (seen.has(item.id)) return false
             seen.add(item.id)
             return true
@@ -100,7 +106,7 @@ export function useCatalogByIds(
     return () => {
       cancelled = true
     }
-  }, [idsKey, revision])
+  }, [idsKey, revision, kind])
 
   const items = useMemo(() => {
     // An empty id set is empty by derivation, no state write needed; a

@@ -1115,7 +1115,9 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
   // the loaded catalog still counts and still shows. Read always, not only
   // while the Planned filter is on, because the hero's Planned figure is
   // its count.
-  const planned = usePlannedTitles()
+  // Asked for this kind's rows, so a title indexed under two kinds is on
+  // both pages rather than whichever row a by-id dedupe kept.
+  const planned = usePlannedTitles(config.kind)
   const plannedOfKind = useMemo(
     () => planned.items.filter((item) => matchesCategoryKind(item, config.kind)),
     [planned.items, config.kind]
