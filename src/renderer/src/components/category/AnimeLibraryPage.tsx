@@ -17,8 +17,10 @@ import {
   filterStateFromSearchParams,
   filterStateToSearchParams,
   matchesCategoryKind,
+  sortMediaItems,
   type HideStateDefaults
 } from '@renderer/lib/mediaHub/categoryFilters'
+import { usePlannedTitles } from '@renderer/lib/mediaHub/usePlannedTitles'
 import {
   CATALOG_BRIDGE_AVAILABLE,
   useCatalogBrowse,
@@ -338,6 +340,8 @@ function LibraryTile({
  * scrolls the app's main pane. This keeps a large catalog from fetching every
  * piece of art merely because one category page opened. */
 function EverythingSection({
+  title,
+  icon,
   items,
   selectedId,
   onSelect,
@@ -421,11 +425,11 @@ function EverythingSection({
   const showLoading = Boolean(backend?.loading) && items.length === 0
 
   return (
-    <section className={styles.everything} aria-label="Everything">
+    <section className={styles.everything} aria-label={title}>
       <div className={styles.shelfHeading}>
         <h2>
-          <Icon name="grid" size={17} />
-          Everything
+          <Icon name={icon} size={17} />
+          {title}
         </h2>
         {countLabel > 0 && (
           <span className={styles.everythingCount}>{countLabel.toLocaleString()} titles</span>
@@ -915,7 +919,8 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
     mediaHubSettings,
     openDetail,
     pendingRestore,
-    dislikedIds
+    dislikedIds,
+    myList
   } = useAppState()
   const [searchParams, setSearchParams] = useSearchParams()
   const location = useLocation()
@@ -1093,9 +1098,32 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
     // standing crawl never carried — the dropdowns must be able to
     // select what the index now demonstrably holds.
   }, [config.kind, kindState, scanToken])
+  // The plan-to-watch list of this kind, from the index by id — the same
+  // source My Stuff and Home's Planned tab read, so a planned title outside
+  // the loaded catalog still counts and still shows. Read always, not only
+  // while the Planned filter is on, because the hero's Planned figure is
+  // its count.
+  const planned = usePlannedTitles()
+  const plannedOfKind = useMemo(
+    () => planned.items.filter((item) => matchesCategoryKind(item, config.kind)),
+    [planned.items, config.kind]
+  )
+  // The grid under the Planned filter: the list itself with the page's other
+  // filters and sort run in memory. The list is small and has no paging, so
+  // this is the whole answer rather than a page of one.
+  const plannedItems = useMemo(
+    () =>
+      filters.planned
+        ? sortMediaItems(applyCategoryFilters(plannedOfKind, filters), filters.sort)
+        : [],
+    [filters, plannedOfKind]
+  )
   const searchResults = useMemo(
-    () => applyWatchStateFilters(categorySearch.results, filters),
-    [categorySearch.results, filters]
+    () =>
+      applyWatchStateFilters(categorySearch.results, filters).filter(
+        (item) => !filters.planned || myList.has(item.id)
+      ),
+    [categorySearch.results, filters, myList]
   )
   // Two cases slice the loaded array instead of querying the index, the
   // way search mode already does:
@@ -1116,7 +1144,13 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
     () => (arrayFallback ? applyWatchStateFilters(library, filters) : []),
     [arrayFallback, library, filters]
   )
-  const browseItems = searchActive ? searchResults : arrayFallback ? fallbackItems : browse.items
+  const browseItems = searchActive
+    ? searchResults
+    : filters.planned
+      ? plannedItems
+      : arrayFallback
+        ? fallbackItems
+        : browse.items
   // Identifies the current browse view for EverythingSection's
   // reveal-depth reset (see useBatchReveal's own doc comment) — anything
   // that changes this is a genuine filter/sort/search/kind change the
@@ -1268,7 +1302,11 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
   // (or the search) for a new query is loading: the grid is empty then, not
   // filtered. The selection is held through the wait, not handed to the hero
   // and back once the page arrives.
-  const membershipKnown = searchActive ? !categorySearch.loading : arrayFallback || !browse.loading
+  const membershipKnown = searchActive
+    ? !categorySearch.loading
+    : filters.planned
+      ? !planned.loading
+      : arrayFallback || !browse.loading
   const selectionStamp = stampLibrarySelection(selectedUnder, selectionPools, selection, queryKey)
   if (selectionStamp !== selectedUnder) setSelectedUnder(selectionStamp)
   const selected = useMemo(
@@ -1289,14 +1327,17 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
 
   // Exact figures from the index, however deep it grows — the loaded
   // array only ever bounded these. Falls back to the array's own counts
-  // for the beat before the index has seeded on a first run. Planned
-  // stays array-derived: myList is an id-set with no kinds, and making
-  // that exact is a later, honest change rather than a quiet guess here.
+  // for the beat before the index has seeded on a first run. Planned is
+  // the list read from the index by id, so it counts planned titles the
+  // loaded array never carried; the array's figure stands in only until
+  // that read lands.
   const libraryTotal = kindTotals.total || library.length
   const completedCount = kindTotals.total
     ? kindTotals.completed
     : library.filter((item) => item.completed).length
-  const inListCount = library.filter((item) => item.inMyList).length
+  const inListCount = planned.loading
+    ? library.filter((item) => item.inMyList).length
+    : plannedOfKind.length
 
   useRestoreBrowsingOrigin(restoreEnsured)
 
@@ -1403,9 +1444,21 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
               <span>
                 <b>{completedCount}</b> Completed
               </span>
-              <span>
+              {/* A way in to the list as well as a figure: the same switch as
+                  the bar's Planned filter. Inside the clickable hero, so the
+                  click must not open the featured title. */}
+              <button
+                type="button"
+                className={`${styles.statButton} ${filters.planned ? styles.statButtonActive : ''}`}
+                aria-pressed={filters.planned}
+                title={filters.planned ? 'Show everything again' : 'Show only what you planned'}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  setFilters({ ...filters, planned: !filters.planned })
+                }}
+              >
                 <b>{inListCount}</b> Planned
-              </span>
+              </button>
             </div>
           </div>
 
@@ -1456,9 +1509,11 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
             resultCount={
               searchActive
                 ? searchResults.length
-                : arrayFallback
-                  ? browseItems.length
-                  : browse.total
+                : filters.planned
+                  ? plannedItems.length
+                  : arrayFallback
+                    ? browseItems.length
+                    : browse.total
             }
           />
           {kindState === 'failed' && (
@@ -1550,8 +1605,8 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
         )}
 
         <EverythingSection
-          title="Everything"
-          icon="grid"
+          title={filters.planned ? 'Planned' : 'Everything'}
+          icon={filters.planned ? 'clock' : 'grid'}
           items={browseItems}
           selectedId={selected?.id ?? null}
           onSelect={setSelection}
@@ -1559,7 +1614,7 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
           initialVisibleCount={restoreVisibleCount}
           viewKey={viewKey}
           backend={
-            searchActive || arrayFallback
+            searchActive || filters.planned || arrayFallback
               ? undefined
               : {
                   total: browse.total,
@@ -1571,9 +1626,17 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
           emptyMessage={
             searchActive
               ? `No ${config.pluralLabel} matched that search.`
-              : browse.error
-                ? `The library index could not be read. Retry above.`
-                : `Try widening a filter or clearing it to see more ${config.pluralLabel}.`
+              : filters.planned
+                ? planned.loading
+                  ? 'Loading your plan-to-watch list…'
+                  : planned.failed
+                    ? 'Your plan-to-watch list could not be read. Try again in a moment.'
+                    : plannedOfKind.length
+                      ? `None of your planned ${config.pluralLabel} match these filters.`
+                      : `Nothing planned in ${config.pluralLabel} yet. Plan a title from its page or card menu and it lands here.`
+                : browse.error
+                  ? `The library index could not be read. Retry above.`
+                  : `Try widening a filter or clearing it to see more ${config.pluralLabel}.`
           }
         />
 

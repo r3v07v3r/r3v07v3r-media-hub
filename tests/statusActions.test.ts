@@ -897,10 +897,11 @@ check('a filter, Hide toggle or search that hides the selected title moves the p
     /searchActive\s*\?\s*\[browseItems, heroItems\]\s*:\s*\[browseItems, continuing, recommended, popular, heroItems\]/
   )
   // An empty grid while a new query's first page (or the search) loads is
-  // not a filter that hid the title.
+  // not a filter that hid the title. The same for the plan-to-watch list
+  // while the Planned filter is reading it.
   assert.match(
     page,
-    /const membershipKnown = searchActive \? !categorySearch\.loading : arrayFallback \|\| !browse\.loading/
+    /const membershipKnown = searchActive\s*\?\s*!categorySearch\.loading\s*:\s*filters\.planned\s*\?\s*!planned\.loading\s*:\s*arrayFallback \|\| !browse\.loading/
   )
 })
 

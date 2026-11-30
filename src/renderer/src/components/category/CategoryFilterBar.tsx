@@ -95,7 +95,8 @@ export function CategoryFilterBar({
     filters.seasonsBucket ||
     filters.episodeLengthBucket ||
     filters.episodesBucket ||
-    filters.status
+    filters.status ||
+    filters.planned
   // The name field goes when the filters it would save do. Going Back to an
   // unfiltered view removes it without needing a blur, and a draft left open
   // would reappear, focused, over the next filter somebody picks.
@@ -115,7 +116,8 @@ export function CategoryFilterBar({
       seasonsBucket: null,
       episodeLengthBucket: null,
       episodesBucket: null,
-      status: null
+      status: null,
+      planned: false
     })
   }
 
@@ -274,6 +276,19 @@ export function CategoryFilterBar({
           ))}
         </select>
       )}
+
+      {/* The plan-to-watch list, without leaving the page: narrows the grid
+          below to what is planned in this kind and leaves the shelves
+          (Continue watching, Recommended) where they are. */}
+      <button
+        type="button"
+        className={`${styles.toggle} ${filters.planned ? styles.toggleActive : ''}`}
+        aria-pressed={filters.planned}
+        onClick={() => set('planned', !filters.planned)}
+      >
+        <Icon name="clock" size={12} />
+        Planned
+      </button>
 
       <button
         type="button"

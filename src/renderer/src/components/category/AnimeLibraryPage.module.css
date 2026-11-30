@@ -148,6 +148,29 @@
   font-size: 14px;
   margin-right: 4px;
 }
+/* The Planned figure is also the Planned filter's switch. It reads as the
+   figures beside it until hovered, so the row stays one line of stats. */
+.statButton {
+  font: inherit;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius-small);
+  padding: 1px 6px;
+  margin: -2px -7px;
+  cursor: pointer;
+}
+.statButton:hover,
+.statButton:focus-visible {
+  border-color: var(--border-active);
+  color: var(--text-secondary);
+}
+.statButtonActive {
+  color: var(--accent-cyan);
+  border-color: var(--accent-cyan);
+  background: rgba(56, 193, 255, 0.12);
+}
 .featuredCopy {
   align-self: center;
   padding: 29px 34px 29px clamp(128px, 11vw, 208px);
