@@ -3329,8 +3329,20 @@ export function createDatabase(filename: string, defaultProfileId: string): Medi
       // join watch history against aired counts. Without it, every
       // id-fetched show read as un-completed and My Stuff's completed
       // badges and hideCompleted preference quietly broke.
-      const out: CatalogItem[] = []
+      // Kept with each row's rank so the answer comes back in the crawl's
+      // own order (ORDER BY rank, id — the Trending sort the browse grid
+      // uses), across chunks, not in whatever order SQLite found the ids.
+      // A grid built from these rows — the library page's Planned filter
+      // — shows Trending by leaving that order alone.
+      const ranked: { item: CatalogItem; rank: number }[] = []
       const completedIds: string[] = []
+      const ordered = (): CatalogItem[] =>
+        ranked
+          .sort(
+            (a, b) =>
+              a.rank - b.rank || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0)
+          )
+          .map((entry) => entry.item)
       try {
         for (let start = 0; start < ids.length; start += 400) {
           const chunk = ids.slice(start, start + 400).filter((id) => typeof id === 'string')
@@ -3345,7 +3357,7 @@ export function createDatabase(filename: string, defaultProfileId: string): Medi
           const rows = sql
             .prepare(
               `SELECT id,kind,title,year,rating,runtime_min,status,poster,background,logo,description,
-                      total_seasons,total_episodes,aired_episodes,simkl_id,grouped_ids,release_date,
+                      total_seasons,total_episodes,aired_episodes,simkl_id,grouped_ids,release_date,rank,
                       (SELECT group_concat(genre, char(31)) FROM catalog_index_genre g
                         WHERE g.id = catalog_index.id AND g.kind = catalog_index.kind) AS genres,
                       ${COMPLETED_SQL} AS completed
@@ -3353,16 +3365,20 @@ export function createDatabase(filename: string, defaultProfileId: string): Medi
             )
             .all(params) as Row[]
           for (const row of rows) {
-            out.push(indexRowToItem(row, String(row.kind) as MediaKind, splitGenres(row.genres)))
+            const rank = Number(row.rank)
+            ranked.push({
+              item: indexRowToItem(row, String(row.kind) as MediaKind, splitGenres(row.genres)),
+              rank: Number.isFinite(rank) ? rank : Number.MAX_SAFE_INTEGER
+            })
             if (rowCompleted(row, laterSeasons)) completedIds.push(String(row.id))
           }
         }
-        return { items: out, completedIds }
+        return { items: ordered(), completedIds }
       } catch (error) {
         // Same reasoning as indexQuery: an empty answer here renders as
         // "you have nothing tracked", which is a claim — log it.
         logError('catalog:index:by-ids', error)
-        return { items: out, completedIds }
+        return { items: ordered(), completedIds }
       }
     },
 

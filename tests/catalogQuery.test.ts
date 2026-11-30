@@ -878,6 +878,19 @@ check('indexByIds returns every kind-row a shared id exists under', () => {
   db.close()
 })
 
+check('indexByIds answers in the index rank order (Trending), not lookup order', () => {
+  // The library page's Planned filter shows these rows as they come and
+  // calls that Trending, so the lookup must hand them back in the same
+  // ORDER BY rank, id the browse grid uses — whatever order the ids were
+  // asked in.
+  const db = tempDb()
+  db.indexUpsert('movie', [item('tt-a'), item('tt-b'), item('tt-c')])
+  const rows = db.indexByIds(['tt-c', 'tt-a', 'tt-b']).items.map((row) => row.id)
+  const trending = db.indexQuery({ kind: 'movie', limit: 10, offset: 0 }).items.map((row) => row.id)
+  assert.deepStrictEqual(rows, trending)
+  db.close()
+})
+
 check('indexExistingIds answers membership exactly, per kind', () => {
   const db = tempDb()
   db.indexUpsert('anime', [item('kitsu:1', { type: 'anime' }), item('kitsu:2', { type: 'anime' })])

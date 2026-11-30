@@ -1300,9 +1300,11 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
   // The Planned grid has no pages to walk: the whole list arrives in one
   // read, and restoreVisibleCount reveals down to the tile once it has.
   // Its restore waits for that read instead of the index's ensureItem.
-  const plannedLoading = planned.loading
+  // A refused read is settled too: useCatalogByIds keeps `loading` up after
+  // a rejection on purpose, and only `failed` says nothing is in flight.
+  const plannedSettled = !planned.loading || planned.failed
   const restoreEnsured =
-    !restorePendingHere || (filters.planned ? !plannedLoading : ensuredFor === pendingRestore)
+    !restorePendingHere || (filters.planned ? plannedSettled : ensuredFor === pendingRestore)
   useEffect(() => {
     if (filters.planned) return
     if (!restorePendingHere || browseLoading || !pendingRestore?.focusedItemId) return
@@ -1332,7 +1334,7 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
   const membershipKnown = searchActive
     ? !categorySearch.loading
     : filters.planned
-      ? !planned.loading
+      ? !planned.loading || planned.failed
       : arrayFallback || !browse.loading
   const selectionStamp = stampLibrarySelection(selectedUnder, selectionPools, selection, queryKey)
   if (selectionStamp !== selectedUnder) setSelectedUnder(selectionStamp)
@@ -1654,10 +1656,10 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
             searchActive
               ? `No ${config.pluralLabel} matched that search.`
               : filters.planned
-                ? planned.loading
-                  ? 'Loading your plan-to-watch list…'
-                  : planned.failed
-                    ? 'Your plan-to-watch list could not be read. Try again in a moment.'
+                ? planned.failed
+                  ? 'Your plan-to-watch list could not be read. Try again in a moment.'
+                  : planned.loading
+                    ? 'Loading your plan-to-watch list…'
                     : plannedOfKind.length
                       ? `None of your planned ${config.pluralLabel} match these filters.`
                       : `Nothing planned in ${config.pluralLabel} yet. Plan a title from its page or card menu and it lands here.`

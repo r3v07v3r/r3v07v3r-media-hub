@@ -901,7 +901,7 @@ check('a filter, Hide toggle or search that hides the selected title moves the p
   // while the Planned filter is reading it.
   assert.match(
     page,
-    /const membershipKnown = searchActive\s*\?\s*!categorySearch\.loading\s*:\s*filters\.planned\s*\?\s*!planned\.loading\s*:\s*arrayFallback \|\| !browse\.loading/
+    /const membershipKnown = searchActive\s*\?\s*!categorySearch\.loading\s*:\s*filters\.planned\s*\?\s*!planned\.loading \|\| planned\.failed\s*:\s*arrayFallback \|\| !browse\.loading/
   )
 })
 
