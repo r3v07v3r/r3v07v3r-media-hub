@@ -53,6 +53,13 @@ export interface CategoryFilterState {
   hideWatched: boolean
   hideCompleted: boolean
   hideDisliked: boolean
+  /** Show only titles on the person's plan-to-watch list in the grid
+   *  below the shelves. Not part of the index query: the list is an id-set
+   *  the index knows nothing about, so the page swaps the grid's source for
+   *  the planned titles themselves (usePlannedTitles) and runs the other
+   *  filters over them in memory. Continue watching / Recommended stay as
+   *  they are — this narrows the grid, not the page. */
+  planned: boolean
   sort: SortKey
 }
 
@@ -104,6 +111,7 @@ export const DEFAULT_FILTER_STATE: CategoryFilterState = {
   hideWatched: false,
   hideCompleted: false,
   hideDisliked: false,
+  planned: false,
   sort: 'trending'
 }
 
@@ -170,6 +178,7 @@ export function filterStateFromSearchParams(
     hideDisliked: params.has('hideDisliked')
       ? params.get('hideDisliked') === '1'
       : hideDefaults.hideDisliked,
+    planned: params.get('planned') === '1',
     sort: sort && SORT_KEYS.has(sort as SortKey) ? (sort as SortKey) : 'trending'
   }
 }
@@ -191,6 +200,7 @@ export function filterStateToSearchParams(filters: CategoryFilterState): URLSear
   params.set('hideWatched', filters.hideWatched ? '1' : '0')
   params.set('hideCompleted', filters.hideCompleted ? '1' : '0')
   params.set('hideDisliked', filters.hideDisliked ? '1' : '0')
+  if (filters.planned) params.set('planned', '1')
   if (filters.sort !== 'trending') params.set('sort', filters.sort)
   return params
 }
