@@ -40,7 +40,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     document.documentElement.dataset.motionUserDisabled = motionUserDisabled ? 'true' : 'false'
   }, [motionUserDisabled])
 
-  const { controlCentreOpen, mediaHubSettings, playbackMedia, partyPanelOpen } = useAppState()
+  const { controlCentreOpen, mediaHubSettings, playbackMedia, partyPanelOpen, resolvingMedia } =
+    useAppState()
 
   // While a film plays, the video is an embedded native child window covering
   // this whole document — every pixel of the page is invisible, but the page
@@ -56,8 +57,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   // show main-window UI, which must stay clickable — so the attribute follows
   // "covered", not "playing". The control centre is the other: a Set up
   // button in the player opens it over the film (AppStateContext hides the
-  // video for it the same way), and its controls must take the click.
-  const playbackCovered = Boolean(playbackMedia) && !partyPanelOpen && !controlCentreOpen
+  // video for it the same way), and its controls must take the click. So is
+  // the loading screen for a title started over another (Next episode, Play
+  // next): the outgoing one is still playbackMedia while it waits, but its
+  // video is already held off screen, and the screen's Cancel must work.
+  const playbackCovered =
+    Boolean(playbackMedia) && !partyPanelOpen && !controlCentreOpen && !resolvingMedia?.takeover
   useEffect(() => {
     document.documentElement.dataset.playbackCovered = playbackCovered ? 'true' : 'false'
   }, [playbackCovered])
