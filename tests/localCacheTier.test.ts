@@ -279,7 +279,31 @@ async function sourceGateChecks(): Promise<void> {
     assert.equal(answer?.result.best?.source, 'torbox')
     assert.equal(answer?.result.best?.infoHash, 'abc123', 'the release the bytes came from')
     assert.equal(answer?.remember, false, 'a download still in flight is never cached')
-    assert.equal(connected.called.recent, false)
+    assert.notEqual(
+      answer?.result,
+      torboxAnswer,
+      'an hour answer for another release does not displace the bytes on disk'
+    )
+
+    // The same release in the hour answer (the next-episode prefetch's case):
+    // the search's whole candidate leads, with its alternates behind it.
+    const resumed: Candidate = {
+      source: 'torbox',
+      infoHash: 'abc123',
+      name: 'Sintel.2010.1080p.BluRay-GRP',
+      languages: ['en']
+    } as Candidate
+    const other: Candidate = { source: 'torbox', infoHash: 'd'.repeat(40), name: 'Sintel 720p' }
+    const searched: Answer = { streams: [other, resumed], best: other }
+    const same = stubs({ local: partialCopy, recent: searched })
+    const fromSearch = await answerFromCacheTiers(
+      { torbox: true, mediaServer: false, lanCache: false },
+      1080,
+      same.lookups
+    )
+    assert.equal(fromSearch?.result.best, resumed, 'the release the bytes came from, whole')
+    assert.deepEqual(fromSearch?.result.streams, [resumed, other], 'alternates kept behind it')
+    assert.equal(fromSearch?.remember, false)
 
     const disconnected = stubs({ local: partialCopy })
     assert.equal(
