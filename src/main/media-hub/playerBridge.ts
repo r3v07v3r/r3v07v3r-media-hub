@@ -681,6 +681,13 @@ export function pushSessionSnapshot(snapshot: PlayerSessionSnapshot): void {
   sendToPlayerOverlay(MEDIA_HUB_CHANNELS.playerSession, snapshot)
 }
 
+/** Where the title playing is and how long it is, straight from mpv's
+ *  observers — 0 for either while nothing has been reported. Read by the
+ *  next-episode prefetch, which waits for the last minutes of an episode. */
+export function playbackClock(): { position: number; duration: number } {
+  return { position: lastTimePos, duration: lastDuration }
+}
+
 export function getSessionSnapshot(): PlayerSessionSnapshot | null {
   return sessionSnapshot
 }

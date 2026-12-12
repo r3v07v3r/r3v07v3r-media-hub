@@ -16,8 +16,22 @@
 import { useAppState } from '@renderer/context/AppStateContext'
 import { useCatalogByIds } from './useCatalogByIds'
 import type { MediaItem } from '@renderer/types'
+import type { MediaKind } from '@shared/media-hub/types'
 
-export function usePlannedTitles(): { items: MediaItem[]; loading: boolean; failed: boolean } {
+/** `kind` narrows to one kind's rows before the by-id dedupe — the library
+ *  pages' Planned filter, where a title indexed under two kinds belongs on
+ *  both pages. Without it, one row per title (Home, My Stuff). */
+export function usePlannedTitles(
+  kind?: MediaKind,
+  /** Bumped by a caller that sees the index grow without a kind settling —
+   *  the library page's scan / household-sync token — so a planned id that
+   *  just got its index row shows up instead of staying missing. */
+  indexRevision: unknown = null
+): {
+  items: MediaItem[]
+  loading: boolean
+  failed: boolean
+} {
   const { myList, adaptCatalogItems, catalogKindStates } = useAppState()
   // From the INDEX by id (stage 4): the loaded catalog is a bounded
   // candidate pool now, and a planned title has every right to live
@@ -31,6 +45,7 @@ export function usePlannedTitles(): { items: MediaItem[]; loading: boolean; fail
     // Refetch when a kind settles — on a fresh database this query can
     // land before the index is seeded, and the early empty answer must
     // not stand once titles exist.
-    `${catalogKindStates.movie}:${catalogKindStates.series}:${catalogKindStates.anime}`
+    `${catalogKindStates.movie}:${catalogKindStates.series}:${catalogKindStates.anime}:${String(indexRevision)}`,
+    kind
   )
 }
