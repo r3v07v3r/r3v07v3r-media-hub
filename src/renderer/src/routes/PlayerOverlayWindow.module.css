@@ -378,13 +378,6 @@
   opacity: 0.75;
 }
 
-.delayRow {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 4px 10px 8px;
-}
-
 .syncBadge {
   margin-left: 10px;
   padding: 2px 8px;
@@ -769,6 +762,8 @@
 .speedButton:focus-visible,
 .nudgeButton:focus-visible,
 .nudgeReset:focus-visible,
+.timingStep:focus-visible,
+.lineChoice:focus-visible,
 .styleToggle:focus-visible {
   outline: 2px solid #38e5ff;
   outline-offset: 2px;
@@ -859,4 +854,130 @@
 .menuItemMore {
   color: var(--accent, #4da3ff);
   font-weight: 600;
+}
+
+/* Subtitle timing (Subtitles menu): auto sync, earlier/later steps in words,
+   and the "Sync to a line" list. */
+.menuItem:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.timingStatus {
+  padding: 2px 10px 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: normal;
+  color: rgba(255, 255, 255, 0.75);
+  max-width: 420px;
+}
+
+.timingStatus[data-tone='problem'] {
+  color: #ffb4a8;
+}
+
+.timingRow {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 4px 10px 6px;
+}
+
+.timingSide {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.timingSideLabel {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.timingSteps {
+  display: flex;
+  gap: 4px;
+}
+
+.timingStep {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  min-width: 38px;
+  padding: 4px 6px;
+  color: #fff;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.timingStep:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.timingValue {
+  flex: 1;
+  min-width: 92px;
+  padding-bottom: 5px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.timingActions {
+  display: flex;
+  gap: 6px;
+  padding: 0 10px 8px;
+}
+
+.linePicker {
+  display: flex;
+  flex-direction: column;
+  /* The menu is a flex column too; without this it squeezes the list to a
+     few rows instead of scrolling itself. */
+  flex-shrink: 0;
+  margin: 0 4px 8px;
+  padding: 4px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.lineChoice {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.lineChoice:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.lineChoiceTime {
+  flex: none;
+  width: 60px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.55);
+  font-variant-numeric: tabular-nums;
+}
+
+.lineChoiceText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 360px;
 }
