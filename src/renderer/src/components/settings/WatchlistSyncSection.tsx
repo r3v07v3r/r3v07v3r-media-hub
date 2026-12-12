@@ -235,7 +235,9 @@ export function WatchlistSyncSection() {
             {/* A service that is not on offer (traktOffered.ts) and was never
                 connected gets no row: its Set up button would lead nowhere. */}
             {report.services
-              .filter((service) => service.connected || service.service !== 'trakt' || TRAKT_OFFERED)
+              .filter(
+                (service) => service.connected || service.service !== 'trakt' || TRAKT_OFFERED
+              )
               .map((service) => (
               <li key={service.service} className={service.error ? styles.reportError : undefined}>
                 <span>{SERVICE_LABELS[service.service]}</span>
