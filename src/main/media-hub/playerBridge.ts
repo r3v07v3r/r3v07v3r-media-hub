@@ -12,6 +12,7 @@
 import { BrowserWindow, app } from 'electron'
 import type { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 import {
@@ -96,6 +97,7 @@ import {
   syncEmbeddedVideo
 } from './mpvEmbed'
 import { getActiveWindow, sendToRenderer } from './rendererBridge'
+import { createPlayerRest } from './playerRest'
 import {
   mainWindowFullscreenTarget,
   setMainWindowFullscreen,
@@ -211,6 +213,175 @@ async function recoverFromHang(): Promise<void> {
   } catch (error) {
     logError('media-hub:player', error)
     queuePatch({ error: 'The player stopped responding' }, true)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Low-memory rest
+// ---------------------------------------------------------------------------
+//
+// A paused title behind a minimised window gives its memory back in two
+// stages; playerRest.ts has the rules and the measurements. This side does
+// the work on mpv and decides who may rest.
+
+/** mpv's aid/sid: a track id, or "no" / false for none. */
+type MpvTrackId = string | number | boolean
+
+/** What a hibernated title needs to come back exactly as it was left. */
+let hibernated: {
+  url: string
+  options: Omit<StartPlayerSessionOptions, 'startSeconds'>
+  position: number
+  aid: MpvTrackId | undefined
+  sid: MpvTrackId | undefined
+  /** Subtitle files added during playback (a fetched .srt), in the order
+   *  they were added, so they land on the same track ids again. */
+  externalSubtitles: string[]
+} | null = null
+
+/** The still shown while hibernated, for an overlay created afterwards. */
+let restingFrame: string | null = null
+
+/** Set by watchParty: a party in progress keeps the player live, since the
+ *  others are waiting on this one's clock. */
+let restBlocked: () => boolean = () => false
+
+export function setPlayerRestBlocker(blocked: () => boolean): void {
+  restBlocked = blocked
+}
+
+const rest = createPlayerRest({
+  canRest: () =>
+    Boolean(lastLoad) &&
+    player.running &&
+    !heldLoad &&
+    !platformCapabilities().hostPlayer &&
+    !restBlocked(),
+  trim: (isCurrent) => player.trimBuffers(isCurrent),
+  untrim: () => player.restoreBuffers(),
+  hibernate: hibernatePlayer,
+  wake: wakePlayer,
+  log: (message) => logError('media-hub:player:rest', message)
+})
+
+/** Drops any rest without waking it: the title it was keeping is gone or
+ *  replaced. Trimmed limits (which a hibernate keeps) would otherwise carry
+ *  into the next title, so they are put back here too. */
+function endRest(): void {
+  const wasResting = rest.stage !== 'awake'
+  rest.reset()
+  hibernated = null
+  if (restingFrame) {
+    restingFrame = null
+    queuePatch({ restingFrame: null }, true)
+  }
+  if (wasResting) void player.restoreBuffers().catch(() => {})
+}
+
+/**
+ * Saves the frame on screen as a data URL for the overlay to show in the
+ * video's place. Best-effort: a hibernate without a still is only a dark
+ * moment on restore, not a reason to keep the memory.
+ */
+async function captureRestingFrame(): Promise<string | null> {
+  const file = path.join(os.tmpdir(), `r3-media-hub-rest-${process.pid}.jpg`)
+  try {
+    // `subtitles`, like the screenshot button: the still should be what was
+    // on screen, line of dialogue included.
+    await player.command('screenshot-to-file', file, 'subtitles')
+    return `data:image/jpeg;base64,${fs.readFileSync(file).toString('base64')}`
+  } catch {
+    return null
+  } finally {
+    fs.rm(file, { force: true }, () => {})
+  }
+}
+
+/**
+ * `isCurrent` turns false when the title is stopped or replaced while this
+ * runs (see playerRest's reset). The reads and the screenshot below take a
+ * moment, so it is asked again right before anything is changed: without
+ * that, a hibernate that started on the outgoing title would unload the one
+ * that replaced it.
+ */
+async function hibernatePlayer(isCurrent: () => boolean): Promise<void> {
+  const load = lastLoad
+  if (!load) return
+  const [aid, sid, trackList] = await Promise.all([
+    player.get<MpvTrackId>('aid').catch(() => undefined),
+    player.get<MpvTrackId>('sid').catch(() => undefined),
+    player.get<unknown[]>('track-list').catch(() => [])
+  ])
+  const externalSubtitles = (Array.isArray(trackList) ? trackList : [])
+    .map((track) => track as { type?: unknown; external?: unknown; 'external-filename'?: unknown })
+    .filter((track) => track.type === 'sub' && track.external === true)
+    .map((track) => String(track['external-filename'] ?? ''))
+    .filter(Boolean)
+  const frame = await captureRestingFrame()
+  // Checked and acted on in the same turn: endRest runs synchronously at the
+  // start of every stop and every new title, so nothing can slip between.
+  if (!isCurrent()) return
+  restingFrame = frame
+  hibernated = {
+    url: load.url,
+    options: load.options,
+    position: lastTimePos,
+    aid,
+    sid,
+    externalSubtitles
+  }
+  queuePatch({ restingFrame }, true)
+  // `stop` frees the demuxer and the decoder and destroys the video child;
+  // the process, its embedding and its observers all stay. Its end-file
+  // carries reason "stop", which the error handler ignores.
+  await player.stopFile()
+}
+
+/** `isCurrent` as for hibernatePlayer: false once the title is stopped or
+ *  replaced, asked before each change below, since none of them may land on
+ *  whatever comes next. */
+async function wakePlayer(isCurrent: () => boolean): Promise<void> {
+  const saved = hibernated
+  hibernated = null
+  if (!saved) return
+  const clearFrame = (): void => {
+    restingFrame = null
+    queuePatch({ restingFrame: null }, true)
+  }
+  // Something else took the player over while it slept.
+  if (lastLoad?.url !== saved.url) {
+    clearFrame()
+    return
+  }
+  try {
+    // A hibernate usually follows a trim, whose low limits are player-wide
+    // and would otherwise hold the reopened title to a 5-second buffer.
+    await player.restoreBuffers()
+    // Opens paused: `pause` is a player-wide property, still true from the
+    // pause that started the rest. A play pressed while this loads lands on
+    // it, and the title starts as soon as it opens.
+    const firstFrame = player.once('playback-restart', 15000)
+    firstFrame.catch(() => {})
+    await player.loadFile(saved.url, {
+      ...loadOptionsOf(saved.options),
+      startSeconds: saved.position,
+      proceed: isCurrent
+    })
+    // Stopped or replaced while opening: the tracks below were the old
+    // title's, and a stop needs no picture to wait for.
+    if (!isCurrent()) return
+    for (const file of saved.externalSubtitles) {
+      await player.command('sub-add', file, 'auto').catch(() => {})
+    }
+    if (saved.aid !== undefined) await player.set('aid', saved.aid).catch(() => {})
+    if (saved.sid !== undefined) await player.set('sid', saved.sid).catch(() => {})
+    // The still stays up until the real picture is under it.
+    await firstFrame.catch(() => {})
+  } catch (error) {
+    logError('media-hub:player', error)
+    if (isCurrent()) queuePatch({ error: 'The title could not be reopened' }, true)
+  } finally {
+    clearFrame()
   }
 }
 
@@ -529,7 +700,9 @@ async function attachObservers(): Promise<void> {
     if (typeof value === 'number') queuePatch({ duration: value })
   })
   await player.observe('pause', (value) => {
-    if (typeof value === 'boolean') queuePatch({ paused: value }, true)
+    if (typeof value !== 'boolean') return
+    queuePatch({ paused: value }, true)
+    rest.notePaused(value)
   })
   await player.observe('volume', (value) => {
     if (typeof value === 'number') queuePatch({ volume: value / 100 })
@@ -863,6 +1036,31 @@ export function playerHeld(): boolean {
 }
 
 /**
+ * Takes the title on screen away the moment the next one is asked for —
+ * Play next, the bar's Next episode, an episode picked from inside the
+ * player — rather than once that one's first copy opens.
+ *
+ * Without it the outgoing episode kept playing through the stream search,
+ * then ran dry when its cache gave way to the incoming one's and stalled, and
+ * only then dropped to the page behind: three changes of picture for one
+ * press. Now there is one, straight to the window's loading screen.
+ *
+ * It is the same hold a held open puts on (paused, unseen, controls away), so
+ * every way out of it is already there: the incoming copy's reveal
+ * (revealHeldPlayer), an ordinary open, or a stop. The difference is the
+ * pause put back on reveal: always playing. Somebody who paused in the
+ * credits and then pressed Next wants the next episode, not a still of it.
+ */
+export async function holdPlayerForNextTitle(): Promise<void> {
+  if (!player.running) return
+  if (!heldLoad) heldPriorPause = false
+  heldLoad = true
+  await player.set('pause', true).catch(() => {})
+  setEmbeddedVideoHidden(true)
+  hidePlayerOverlayForMainUi()
+}
+
+/**
  * Ensures mpv is running and embedded, opens the control overlay, and loads
  * `url`. `url` is validated inside MpvPlayer.loadFile — see assertPlayableUrl,
  * which is the guard that used to sit immediately before every ffmpeg spawn.
@@ -875,6 +1073,9 @@ export async function startPlayerSession(
   if (!mainWindow || mainWindow.isDestroyed()) {
     throw new Error('No application window is available for playback.')
   }
+
+  // A new title (or a hang recovery's reload) replaces whatever was resting.
+  endRest()
 
   // Where the host shows the video (the Android app), there is no window to
   // embed into and no binary to find: the host starts libmpv when asked, and
@@ -934,6 +1135,10 @@ export async function startPlayerSession(
   // otherwise starts playing at once), so a copy that turns out to be the
   // wrong one is never shown starting. The controls of a title already on
   // screen go too: the loading screen behind them is what to look at now.
+  // An ordinary open that ends a hold has the controls to bring back too: the
+  // hold took them away (hidePlayerOverlayForMainUi), and only
+  // revealHeldPlayer used to undo that.
+  let releasedHold = false
   if (options.held) {
     if (!heldLoad) heldPriorPause = await player.get<boolean>('pause').catch(() => false)
     heldLoad = true
@@ -942,6 +1147,7 @@ export async function startPlayerSession(
     hidePlayerOverlayForMainUi()
   } else if (heldLoad) {
     heldLoad = false
+    releasedHold = true
     await player.set('pause', heldPriorPause).catch(() => {})
   }
 
@@ -1073,6 +1279,7 @@ export async function startPlayerSession(
   if (!options.held) {
     setEmbeddedVideoHidden(mainWindowUiOpen)
     if (mainWindowUiOpen) hidePlayerOverlayForMainUi()
+    else if (releasedHold) showPlayerOverlayAfterMainUi()
   }
 
   const tracks = await readTracks()
@@ -1102,6 +1309,7 @@ export async function revealHeldPlayer(): Promise<void> {
  *  app UI behind it visible again. */
 export async function stopPlayerSession(): Promise<void> {
   untrackWindow?.()
+  endRest()
   // A stop in the middle of a held open: the next title starts the way this
   // one would have.
   if (heldLoad) {
@@ -1147,6 +1355,7 @@ export async function shutdownPlayer(): Promise<void> {
  */
 export async function addSubtitleFileToPlayer(filePath: string): Promise<number> {
   if (!player.running) throw new Error('No title is currently playing.')
+  await rest.ensureAwake()
   await player.command('sub-add', filePath, 'select')
   // Report which ordinal it landed on so the menu can mark it active
   // immediately, rather than waiting for the observed track-list push.
@@ -1232,10 +1441,25 @@ function trackWindow(mainWindow: BrowserWindow): void {
   mainWindow.on('enter-full-screen', syncSettled)
   mainWindow.on('leave-full-screen', syncSettled)
 
+  // Whether anyone can see the app, for the low-memory rest. Minimised and
+  // hidden (the tray) both count as away; either way back is a return.
+  const away = (): void => rest.noteAway(true)
+  const back = (): void => rest.noteAway(false)
+  mainWindow.on('minimize', away)
+  mainWindow.on('hide', away)
+  mainWindow.on('restore', back)
+  mainWindow.on('show', back)
+  rest.noteAway(mainWindow.isMinimized() || !mainWindow.isVisible())
+
   untrackWindow = () => {
     mainWindow.off('resize', sync)
     mainWindow.off('enter-full-screen', syncSettled)
     mainWindow.off('leave-full-screen', syncSettled)
+    mainWindow.off('minimize', away)
+    mainWindow.off('hide', away)
+    mainWindow.off('restore', back)
+    mainWindow.off('show', back)
+    rest.noteAway(false)
     untrackWindow = null
   }
 }
@@ -1287,6 +1511,9 @@ type PlayerCommandOutcome = { path?: string } | void
  *  the renderer is our own — the IPC surface is the boundary, not the intent of
  *  the code on the other side of it. */
 async function runCommand(command: PlayerCommand): Promise<PlayerCommandOutcome> {
+  // A resting player has no file loaded (or a trimmed buffer): every command
+  // is about the title, so it comes back first.
+  await rest.ensureAwake()
   // A held copy (StartPlayerSessionOptions.held) stays paused until it is
   // revealed: a watch-party Play arriving while copies are still being
   // checked would otherwise start one, audibly, behind the loading screen.
@@ -1622,5 +1849,8 @@ async function currentState(): Promise<PlayerStatePatch> {
   // three modes the pair currently represents.
   patch.fitMode = fitMode
   patch.tracks = await readTracks()
+  // While hibernated mpv has no file, so most of the reads above come back
+  // empty; the still is what an overlay opened now should show.
+  if (restingFrame) patch.restingFrame = restingFrame
   return patch
 }

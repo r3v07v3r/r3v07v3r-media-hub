@@ -34,6 +34,7 @@ import {
     hideWatched: true,
     hideCompleted: false,
     hideDisliked: true,
+    planned: true,
     sort: 'rating-desc'
   }
   const query = filterStateToCatalogQuery('anime', filters, { offset: 120, limit: 60 })

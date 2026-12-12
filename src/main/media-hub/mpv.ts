@@ -261,6 +261,9 @@ function bufferProfileFor(bufferSeconds: number | undefined): {
   return BUFFER_PROFILES[Number(bufferSeconds)] ?? BUFFER_PROFILES[3]
 }
 
+/** The recent history kept behind the playhead, so a short seek back is instant. */
+const DEMUXER_BACK_BYTES = '128MiB'
+
 const COMMAND_TIMEOUT_MS = 15000
 
 /**
@@ -316,6 +319,9 @@ export class MpvPlayer {
   private hangTimer: NodeJS.Timeout | null = null
   /** The most recent request that gave up waiting — see checkForHang. */
   private lastTimedOut: { sentAt: number; timedOutAt: number; description: string } | null = null
+  /** The buffer limits this process was launched with — what restoreBuffers
+   *  puts back after trimBuffers. */
+  private profile = bufferProfileFor(undefined)
 
   get running(): boolean {
     return Boolean(this.child && !this.child.killed && this.socket)
@@ -333,6 +339,7 @@ export class MpvPlayer {
 
     const { wid, bufferSeconds, onLog, onHung, spawnImpl = spawn } = options
     const profile = bufferProfileFor(bufferSeconds)
+    this.profile = profile
     this.onLog = onLog ?? (() => {})
     this.onHung = onHung ?? (() => {})
     this.pipeName = `r3-media-hub-mpv-${crypto.randomBytes(12).toString('hex')}`
@@ -446,7 +453,7 @@ export class MpvPlayer {
       `--demuxer-max-bytes=${profile.maxBytes}`,
       // Keeps recent history in memory so a short seek backwards is instant
       // rather than a re-read.
-      '--demuxer-max-back-bytes=128MiB',
+      `--demuxer-max-back-bytes=${DEMUXER_BACK_BYTES}`,
       // WINDOW DRAGGING OFF. A drag gesture must never translate the embedded
       // child inside its parent — and with dragging on, mpv treats a
       // left-press on the picture as the start of one.
@@ -710,7 +717,7 @@ export class MpvPlayer {
    */
   async loadFile(
     url: string,
-    { startSeconds, audioLanguage, subtitleLanguage, videoScaling }: LoadFileOptions = {}
+    { startSeconds, audioLanguage, subtitleLanguage, videoScaling, proceed }: LoadFileOptions = {}
   ): Promise<void> {
     // Defense in depth immediately before the load — see assertPlayableUrl.
     assertPlayableUrl(url)
@@ -727,8 +734,19 @@ export class MpvPlayer {
     // all. (mpv agrees it is a string: `get_property start` returns "120", not
     // 120.) Skipping the write entirely at 0 also avoids setting an option that
     // says nothing — the default is already "play from the beginning".
-    if (Number.isFinite(startSeconds) && (startSeconds as number) > 0) {
-      await this.set('start', String(startSeconds))
+    //
+    // It is a player-wide option, not a per-file one, so it is cleared again
+    // once this load is over (see the finally below): left set, it carried
+    // into the next title, which opened at wherever a reload had last
+    // restarted one (the error retry, a hang recovery, a wake from rest).
+    // Measured: start=120, then a load with no write, opened at 120 too.
+    // (loadfile's per-file options would avoid the global entirely, but need
+    // mpv 0.38+, and the Android build's libmpv is not this binary.)
+    const startsPartway = Number.isFinite(startSeconds) && (startSeconds as number) > 0
+    if (startsPartway) await this.set('start', String(startSeconds))
+    if (proceed && !proceed()) {
+      if (startsPartway) await this.set('start', 'none').catch(() => {})
+      return
     }
     const loaded = this.once('file-loaded', 60000)
     // If `loadfile` itself is refused, `loaded` is never awaited below and
@@ -743,6 +761,8 @@ export class MpvPlayer {
       await loaded
     } finally {
       this.loading = false
+      // "none" is mpv's own "from the beginning". The open has already read it.
+      if (startsPartway) await this.set('start', 'none').catch(() => {})
     }
     // AFTER the load, not before: --reset-on-next-file (see the launch
     // arguments) puts the scalers back to mpv's defaults as each file
@@ -787,6 +807,60 @@ export class MpvPlayer {
     ]) {
       await this.command('keybind', key, `script-message ${message}`).catch(() => {})
     }
+  }
+
+  /**
+   * Gives back most of the demuxer's memory while a title sits paused, and
+   * keeps the frame on screen exactly where it was. See playerRest.ts.
+   *
+   * Measured on a 22 Mbps 1080p file paused with the 3-second preset's
+   * limits: 535 MB private before, 272 MB after, and the full readahead back
+   * within two seconds of playing again. Each step is load-bearing:
+   *   - Lowering the limits alone frees NOTHING. mpv only applies them when
+   *     it next prunes, and it never discards bytes it has already read
+   *     ahead of the playhead.
+   *   - `drop-buffers` does discard them, but restarts the demuxer from
+   *     wherever its READER had got to, a whole readahead past the frame
+   *     being shown (seen: paused at 208 s, picture jumped to 270 s).
+   *   - So the exact seek back to the saved position is what keeps the
+   *     picture, and the place, unchanged.
+   * The pause is untouched throughout.
+   *
+   * `isCurrent` turns false when the title is stopped or replaced while
+   * this runs. It is asked before each step that acts on the file: a seek
+   * to the OLD title's position landing on the new one would be the worst
+   * of them. A trim abandoned part-way puts the limits back, since nothing
+   * else will.
+   */
+  async trimBuffers(isCurrent: () => boolean = () => true): Promise<void> {
+    if (!this.socket) return
+    const position = await this.get<number>('time-pos').catch(() => undefined)
+    if (!isCurrent()) return
+    await this.set('demuxer-readahead-secs', 5)
+    await this.set('cache-secs', 5)
+    await this.set('demuxer-max-bytes', '32MiB')
+    await this.set('demuxer-max-back-bytes', '0')
+    if (!isCurrent()) {
+      await this.restoreBuffers()
+      return
+    }
+    await this.command('drop-buffers')
+    if (typeof position === 'number' && Number.isFinite(position) && isCurrent()) {
+      await this.command('seek', position, 'absolute+exact')
+    }
+    // Replaced during those last two: the new title must not inherit the
+    // lowered limits, and its session never saw this trim to undo it.
+    if (!isCurrent()) await this.restoreBuffers()
+  }
+
+  /** Puts back the limits trimBuffers lowered. The demuxer refills on its own
+   *  once playback moves again. */
+  async restoreBuffers(): Promise<void> {
+    if (!this.socket) return
+    await this.set('demuxer-readahead-secs', this.profile.readaheadSeconds)
+    await this.set('cache-secs', this.profile.readaheadSeconds)
+    await this.set('demuxer-max-bytes', this.profile.maxBytes)
+    await this.set('demuxer-max-back-bytes', DEMUXER_BACK_BYTES)
   }
 
   /** Unloads the current file, which is also what destroys mpv's embedded
@@ -844,6 +918,11 @@ export interface LoadFileOptions {
    *  the setting takes effect on the next title instead of needing a restart —
    *  mpv's scaler properties are all runtime-settable. */
   videoScaling?: VideoScalingPreset
+  /** Asked once more right before `loadfile` is sent, in the same turn as
+   *  the send. False abandons the open without touching the player: a
+   *  reopen (playerBridge's wake from rest) whose title was stopped or
+   *  replaced during the writes above must not load it again. */
+  proceed?: () => boolean
 }
 
 /**

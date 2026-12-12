@@ -878,6 +878,19 @@ check('indexByIds returns every kind-row a shared id exists under', () => {
   db.close()
 })
 
+check('indexByIds answers in the index rank order (Trending), not lookup order', () => {
+  // The library page's Planned filter shows these rows as they come and
+  // calls that Trending, so the lookup must hand them back in the same
+  // ORDER BY rank, id the browse grid uses — whatever order the ids were
+  // asked in.
+  const db = tempDb()
+  db.indexUpsert('movie', [item('tt-a'), item('tt-b'), item('tt-c')])
+  const rows = db.indexByIds(['tt-c', 'tt-a', 'tt-b']).items.map((row) => row.id)
+  const trending = db.indexQuery({ kind: 'movie', limit: 10, offset: 0 }).items.map((row) => row.id)
+  assert.deepStrictEqual(rows, trending)
+  db.close()
+})
+
 check('indexExistingIds answers membership exactly, per kind', () => {
   const db = tempDb()
   db.indexUpsert('anime', [item('kitsu:1', { type: 'anime' }), item('kitsu:2', { type: 'anime' })])
@@ -935,6 +948,21 @@ check('indexByIds carries completion membership for its rows', () => {
   db.markWatched({ id: 'tt0003', type: 'series', title: 'tt0003' }, { season: 1, episode: 2 })
   const full = db.indexByIds(['tt0001', 'tt0002', 'tt0003'])
   assert.deepStrictEqual(full.completedIds.sort(), ['tt0001', 'tt0003'])
+  db.close()
+})
+
+check('indexByIds says per kind which row is complete', () => {
+  // One id, two kind-rows, different aired counts: one episode watched
+  // completes the one-episode row and not the two-episode one. completedIds
+  // (any row) says complete; a one-kind reader needs the per-kind answer.
+  const db = tempDb()
+  db.indexUpsert('series', [airedSeries('tt0005', 2)])
+  db.indexUpsert('anime', [{ ...airedSeries('tt0005', 1), type: 'anime' }])
+  db.markWatched({ id: 'tt0005', type: 'series', title: 'tt0005' }, { season: 1, episode: 1 })
+  const answer = db.indexByIds(['tt0005'])
+  assert.deepStrictEqual(answer.completedIds, ['tt0005'])
+  assert.deepStrictEqual(answer.completedByKind.anime, ['tt0005'])
+  assert.strictEqual(answer.completedByKind.series, undefined)
   db.close()
 })
 

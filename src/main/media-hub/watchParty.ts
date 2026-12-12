@@ -71,7 +71,7 @@ import {
   type PartySenderRole
 } from '../../shared/media-hub/partyAuthority'
 import { encrypt, partySyncCredentials, readSettings, writeSettings } from './settingsStore'
-import { currentPlaybackForParty } from './playerBridge'
+import { currentPlaybackForParty, setPlayerRestBlocker } from './playerBridge'
 import { sendToRenderer } from './rendererBridge'
 import { sendToPlayerOverlay } from './playerWindow'
 import { attemptPortMapping } from './upnp'
@@ -646,6 +646,9 @@ interface PartySyncConnectArgs {
 
 /** Registers every `party:*` and `party-sync:*` IPC handler (hosting — direct LAN/WAN with optional UPnP, and relay via R3-Party-Sync —, joining, leaving, status, chat, now-playing/playback-action broadcast, and R3-Party-Sync connect/disconnect). */
 export function registerWatchPartyIpc(): void {
+  // Host or member, the others follow this player's clock (or it follows
+  // theirs): it never unloads its title to save memory while a party is on.
+  setPlayerRestBlocker(() => party !== null)
   handle<PartyHostArgs, PartyHostResult>(MEDIA_HUB_CHANNELS.partyHost, async (_e, payload) => {
     if (party) throw new Error('You are already in a watch party. Leave it first.')
     const { name: rawName } = payload || {}

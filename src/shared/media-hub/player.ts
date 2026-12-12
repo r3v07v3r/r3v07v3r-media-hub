@@ -276,6 +276,10 @@ export interface PlayerStatePatch {
   /** A terminal playback failure. mpv reports these through `end-file` with a
    *  reason rather than anything resembling MediaError.code. */
   error?: string
+  /** A still of the paused frame (a data: URL) while the player rests with
+   *  its file unloaded, shown in the video's place until the reload's first
+   *  frame is under it. null once it is. See main's playerRest.ts. */
+  restingFrame?: string | null
 }
 
 /**
