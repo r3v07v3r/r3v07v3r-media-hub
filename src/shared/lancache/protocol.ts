@@ -26,16 +26,33 @@ export interface LanCachePingResponse {
    *  relay connection per room. Absent on daemons from before the hop
    *  existed, which is exactly the signal to connect direct. */
   roomsHop?: boolean
+  /** Pairing/transport contract version (shared/lancache/pairingProof.ts).
+   *  Absent on daemons from before HTTPS and pinned certificates; the app
+   *  refuses to join those. */
+  protocol?: number
 }
 
-/** What POST /api/pair answers. The request carries a device name and
- *  nothing else — there is no code any more. The token that comes back
- *  authorises NOTHING until an administrator approves it, so the app must
- *  store it and then poll GET /api/pair/status. */
+/** What POST /api/pair/commit answers: the first half of a join. The
+ *  daemon's nonce is fixed (and hashed into `commitment`) before it sees
+ *  the app's. */
+export interface LanCachePairCommitResponse {
+  commitId?: string
+  commitment?: string
+}
+
+/** What POST /api/pair answers. The request carries a device name, the
+ *  app's join nonce and the commitId (for the verification code) — there is
+ *  no code any more. The token that comes back authorises NOTHING until an
+ *  administrator approves it, so the app must store it and then poll GET
+ *  /api/pair/status. */
 export interface LanCachePairResponse {
   token?: string
   serverName?: string
   status?: 'approved' | 'pending'
+  /** When the daemon stops honouring the token (the app renews it first). */
+  expiresAt?: number
+  /** The nonce committed to by /api/pair/commit, revealed now. */
+  serverNonce?: string
 }
 
 export interface LanCacheDevice {
@@ -49,6 +66,14 @@ export interface LanCacheDevice {
   quotaBytes: number | null
   isAdmin: boolean
   isYou: boolean
+  /** The six-digit code the daemon computed for this device's join. The
+   *  administrator compares it with the code the joining device shows
+   *  before approving; '' for a join made by an older app. */
+  verification?: string
+  /** The address the join request came from. */
+  source?: string
+  /** When this device's token stops working unless it is renewed. */
+  expiresAt?: number
 }
 
 /** One title this device fetched onto the cache server. Only ever the
