@@ -4,6 +4,7 @@ import { useAppState } from '@renderer/context/AppStateContext'
 import { MediaItem, matchTier } from '@renderer/types'
 import { Icon } from '@renderer/components/icons/Icon'
 import { resolveArtwork } from '@renderer/lib/artwork'
+import { tileArtUrl } from '@renderer/lib/artwork/tileArt'
 import { ArtworkImage } from '@renderer/components/media/ArtworkImage'
 import { WatchStatusBadge } from '@renderer/components/media/WatchStatusBadge'
 import { getWatchStatus, type WatchStatus } from '@renderer/lib/mediaHub/watchStatus'
@@ -159,7 +160,7 @@ export function MediaCard({
         }`}
       >
         <ArtworkImage
-          src={artwork.backdropUrl ?? artwork.posterUrl}
+          src={tileArtUrl(artwork)}
           alt=""
           fallbackTitle={title}
           artTint={media.artTint}
