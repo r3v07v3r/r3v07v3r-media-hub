@@ -37,7 +37,13 @@ import {
 } from '@shared/media-hub/player'
 import { skipWindowsFromChapters } from '@shared/media-hub/skipChapters'
 import { upNextLeadSeconds, type NextEpisodeRef } from '@shared/media-hub/nextEpisode'
-import type { PlayerChapter, PlayerSessionMedia } from '@shared/media-hub/player'
+import type {
+  PlayerChapter,
+  PlayerSessionMedia,
+  SubtitleLineChoice,
+  SubtitleSyncOutcome,
+  SubtitleSyncProblem
+} from '@shared/media-hub/player'
 import { subtitleProviderName } from '@shared/media-hub/subtitleProviders'
 import type { SubtitleResult } from '@shared/media-hub/types'
 import {
@@ -102,9 +108,59 @@ const UP_NEXT_FALLBACK_MIN_DURATION = 300
  *  of asking for one per pixel — each is a separate short-lived process. */
 const THUMBNAIL_BUCKET_SECONDS = 5
 const SCRUB_PREVIEW_WIDTH = 160
-/** How far a manual subtitle offset can be nudged per press. mpv applies it
- *  live; there is no re-render of anything. */
-const SUBTITLE_DELAY_STEP = 0.25
+/** The subtitle timing steps, smallest first. One 0.25 s step was all there
+ *  was, under a bare − and +: a subtitle from another copy of a film is
+ *  often several seconds out, and nothing said which way was which. */
+const SUBTITLE_DELAY_STEPS = [0.1, 1, 5] as const
+
+/** What the timing control says about the delay mpv has applied. */
+function subtitleTimingLabel(delay: number): string {
+  if (Math.abs(delay) < 0.005) return 'On time'
+  return `${Math.abs(delay).toFixed(Math.abs(delay) >= 10 ? 1 : 2)} s ${delay > 0 ? 'later' : 'earlier'}`
+}
+
+/** The speed note, for the frame-rate mix-ups auto sync corrects. */
+function subtitleSpeedLabel(speed: number): string | null {
+  if (Math.abs(speed - 1) < 0.0001) return null
+  const known: Array<[number, string]> = [
+    [25 / 23.976, 'made for a 25 fps copy'],
+    [23.976 / 25, 'made for a 23.976 fps copy'],
+    [25 / 24, 'made for a 25 fps copy'],
+    [24 / 25, 'made for a 24 fps copy'],
+    [24 / 23.976, 'made for a 24 fps copy'],
+    [23.976 / 24, 'made for a 23.976 fps copy']
+  ]
+  const match = known.find(([value]) => Math.abs(value - speed) < 0.0001)
+  return match
+    ? `Speed corrected: these subtitles were ${match[1]}.`
+    : `Speed ×${speed.toFixed(4)}.`
+}
+
+const SUBTITLE_SYNC_PROBLEMS: Record<SubtitleSyncProblem, string> = {
+  'no-subtitle': 'Turn a subtitle on first.',
+  embedded:
+    'This subtitle came inside the video, so it is already timed for it. Auto sync is for subtitles downloaded below.',
+  unreadable: 'Could not read this subtitle file.',
+  'no-audio': 'There is no audio track to listen to.',
+  'not-enough-audio':
+    'Not enough of the film around here has downloaded yet. Try again in a minute.',
+  'not-enough-talking':
+    'Could not hear enough talking in the last few minutes. Try again after a scene with dialogue.',
+  'subtitle-changed': 'The subtitle changed while listening. Press Auto sync again for this one.'
+}
+
+function subtitleSyncMessage(outcome: SubtitleSyncOutcome): string {
+  if (!outcome.ok) return SUBTITLE_SYNC_PROBLEMS[outcome.problem]
+  const timing = subtitleTimingLabel(outcome.delay)
+  return `Lined up against ${outcome.linesHeard} lines: ${timing === 'On time' ? 'they were already on time' : `now shown ${timing}`}. If they drift later on, press Auto sync again.`
+}
+
+/** "in 12 s" / "20 s ago", for the line picker. */
+function relativeLineTime(seconds: number): string {
+  const rounded = Math.round(seconds)
+  if (rounded === 0) return 'now'
+  return rounded > 0 ? `in ${rounded} s` : `${-rounded} s ago`
+}
 
 type Menu =
   'audio' | 'subtitles' | 'fit' | 'scaling' | 'picture' | 'playback' | 'info' | 'anime4k' | null
@@ -210,7 +266,23 @@ function PlayerControls() {
   // release names in a popover is a wall. Keyed to the title, like the
   // results, so the next episode opens folded again.
   const [subtitleListExpandedFor, setSubtitleListExpandedFor] = useState<string | null>(null)
-  const [subtitleDelay, setSubtitleDelay] = useState(0)
+  // Auto sync's progress and last answer, and the "Sync to a line" list —
+  // both keyed to the title, so the next one opens without them.
+  const [subtitleSync, setSubtitleSync] = useState<{
+    key: string
+    phase: 'listening' | 'done' | 'failed'
+    message: string
+  } | null>(null)
+  const [subtitleLinePicker, setSubtitleLinePicker] = useState<{
+    key: string
+    lines: SubtitleLineChoice[] | null
+    /** The track the lines came from — sent back with the line chosen, so
+     *  main refuses it if another subtitle is on by then. */
+    track: string
+    problem: string | null
+    at: number
+  } | null>(null)
+  const nearestLineRef = useRef<HTMLButtonElement | null>(null)
   // The bottom bar's size and its inset from the window's bottom edge, as
   // measured, from which the subtitles' clearance is worked out at render.
   const [barGeometry, setBarGeometry] = useState<{ height: number; inset: number } | null>(null)
@@ -389,6 +461,10 @@ function PlayerControls() {
     }
   }, [chapterRanges, currentChapter, timePos])
   const audioDelay = state.audioDelay ?? 0
+  // Observed off mpv, not kept here: a new title or a new subtitle file
+  // resets mpv's timing, and auto sync sets it from main.
+  const subtitleDelay = state.subtitleDelay ?? 0
+  const subtitleSpeed = state.subtitleSpeed ?? 1
   const subtitleStyle = session?.settings.subtitleStyle ?? DEFAULT_SUBTITLE_STYLE
   const subtitleStyled = !isSubtitleStyleDefault(subtitleStyle)
   const nightMode = session?.settings.nightModeEnabled === true
@@ -1405,12 +1481,92 @@ function PlayerControls() {
 
   const nudgeSubtitleDelay = useCallback(
     (deltaSeconds: number) => {
-      const next = Math.round((subtitleDelay + deltaSeconds) * 100) / 100
-      setSubtitleDelay(next)
-      void command({ type: 'set-subtitle-delay', seconds: next })
+      void command({ type: 'nudge-subtitle-delay', seconds: deltaSeconds })
     },
-    [subtitleDelay, command]
+    [command]
   )
+
+  const autoSyncSubtitles = useCallback(async () => {
+    const key = mediaKey
+    setSubtitleSync({
+      key,
+      phase: 'listening',
+      message: 'Listening to the last few minutes of dialogue. The film keeps playing.'
+    })
+    setSubtitleLinePicker(null)
+    try {
+      const result = await command({ type: 'auto-sync-subtitles' })
+      const outcome = result?.subtitleSync
+      if (!outcome) throw new Error('Auto sync did not answer.')
+      setSubtitleSync({
+        key,
+        phase: outcome.ok ? 'done' : 'failed',
+        message: subtitleSyncMessage(outcome)
+      })
+    } catch (error) {
+      setSubtitleSync({
+        key,
+        phase: 'failed',
+        message: error instanceof Error ? error.message : 'Auto sync failed.'
+      })
+    }
+  }, [command, mediaKey])
+
+  // The line list belongs to one title AND one subtitle track: picking or
+  // downloading another subtitle puts a different key here, which hides the
+  // old list, so none of its lines can be clicked onto the new one.
+  const linePickerKey = `${mediaKey}|${state.subtitleOrdinal ?? -1}`
+
+  const toggleSubtitleLinePicker = useCallback(async () => {
+    if (subtitleLinePicker?.key === linePickerKey) {
+      setSubtitleLinePicker(null)
+      return
+    }
+    const key = linePickerKey
+    setSubtitleLinePicker({ key, lines: null, track: '', problem: null, at: timePos })
+    try {
+      const result = await command({ type: 'subtitle-lines' })
+      setSubtitleLinePicker({
+        key,
+        lines: result?.subtitleLines ?? null,
+        track: result?.subtitleLinesTrack ?? '',
+        problem: result?.subtitleLinesProblem
+          ? SUBTITLE_SYNC_PROBLEMS[result.subtitleLinesProblem]
+          : result?.subtitleLines?.length
+            ? null
+            : 'No lines near here.',
+        at: timePos
+      })
+    } catch (error) {
+      setSubtitleLinePicker({
+        key,
+        lines: null,
+        track: '',
+        problem: error instanceof Error ? error.message : 'Could not read the lines.',
+        at: timePos
+      })
+    }
+  }, [command, linePickerKey, subtitleLinePicker, timePos])
+
+  const syncSubtitleToLine = useCallback(
+    async (line: SubtitleLineChoice, track: string) => {
+      const key = mediaKey
+      setSubtitleLinePicker(null)
+      // `command` reports a refusal (another subtitle on by now) itself, and
+      // answers undefined for it.
+      const result = await command({ type: 'sync-subtitle-to-line', start: line.start, track })
+      if (result) setSubtitleSync({ key, phase: 'done', message: 'Synced to that line.' })
+    },
+    [command, mediaKey]
+  )
+
+  // The list opens on the line nearest the playhead rather than at the top
+  // of three minutes of dialogue.
+  const linePickerLines =
+    subtitleLinePicker?.key === linePickerKey ? subtitleLinePicker.lines : null
+  useEffect(() => {
+    if (linePickerLines?.length) nearestLineRef.current?.scrollIntoView({ block: 'center' })
+  }, [linePickerLines])
 
   // --- Rooms activity -------------------------------------------------------
   // Main decides where this actually goes out (sharing is opt-in per room).
@@ -2002,23 +2158,133 @@ function PlayerControls() {
                 ))}
 
                 <div className={styles.menuHeading}>Timing</div>
-                <div className={styles.delayRow}>
+                <button
+                  type="button"
+                  className={styles.menuItem}
+                  disabled={subtitleSync?.key === mediaKey && subtitleSync.phase === 'listening'}
+                  onClick={() => void autoSyncSubtitles()}
+                >
+                  {subtitleSync?.key === mediaKey && subtitleSync.phase === 'listening'
+                    ? 'Auto sync: listening…'
+                    : 'Auto sync to the dialogue'}
+                </button>
+                {subtitleSync?.key === mediaKey && (
+                  <div
+                    className={styles.timingStatus}
+                    data-tone={subtitleSync.phase === 'failed' ? 'problem' : undefined}
+                    role="status"
+                  >
+                    {subtitleSync.message}
+                  </div>
+                )}
+                {/* Which way is which, in words: mpv's sub-delay is "later"
+                    when positive, which a bare − and + never said. */}
+                <div className={styles.timingRow}>
+                  <div className={styles.timingSide}>
+                    <span className={styles.timingSideLabel}>Show earlier</span>
+                    <div className={styles.timingSteps}>
+                      {[...SUBTITLE_DELAY_STEPS].reverse().map((step) => (
+                        <button
+                          key={step}
+                          type="button"
+                          className={styles.timingStep}
+                          aria-label={`Show subtitles ${step} seconds earlier`}
+                          onClick={() => nudgeSubtitleDelay(-step)}
+                        >
+                          {step}s
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <output className={styles.timingValue}>
+                    {subtitleTimingLabel(subtitleDelay)}
+                  </output>
+                  <div className={styles.timingSide}>
+                    <span className={styles.timingSideLabel}>Show later</span>
+                    <div className={styles.timingSteps}>
+                      {SUBTITLE_DELAY_STEPS.map((step) => (
+                        <button
+                          key={step}
+                          type="button"
+                          className={styles.timingStep}
+                          aria-label={`Show subtitles ${step} seconds later`}
+                          onClick={() => nudgeSubtitleDelay(step)}
+                        >
+                          {step}s
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                {subtitleSpeedLabel(subtitleSpeed) && (
+                  <div className={styles.timingStatus}>{subtitleSpeedLabel(subtitleSpeed)}</div>
+                )}
+                <div className={styles.timingActions}>
                   <button
                     type="button"
-                    className={styles.button}
-                    onClick={() => nudgeSubtitleDelay(-SUBTITLE_DELAY_STEP)}
+                    className={styles.nudgeReset}
+                    aria-expanded={subtitleLinePicker?.key === linePickerKey}
+                    onClick={() => void toggleSubtitleLinePicker()}
                   >
-                    −
+                    {subtitleLinePicker?.key === linePickerKey
+                      ? 'Close line list'
+                      : 'Sync to a line…'}
                   </button>
-                  <span className={styles.time}>{subtitleDelay.toFixed(2)}s</span>
                   <button
                     type="button"
-                    className={styles.button}
-                    onClick={() => nudgeSubtitleDelay(SUBTITLE_DELAY_STEP)}
+                    className={styles.nudgeReset}
+                    disabled={
+                      Math.abs(subtitleDelay) < 0.005 && Math.abs(subtitleSpeed - 1) < 0.0001
+                    }
+                    onClick={() => {
+                      setSubtitleSync(null)
+                      void command({ type: 'reset-subtitle-timing' })
+                    }}
                   >
-                    +
+                    Reset
                   </button>
                 </div>
+                {subtitleLinePicker?.key === linePickerKey && (
+                  <div className={styles.timingStatus}>
+                    {subtitleLinePicker.problem ??
+                      (subtitleLinePicker.lines
+                        ? 'Click a line the moment you hear it said.'
+                        : 'Reading the lines…')}
+                  </div>
+                )}
+                {subtitleLinePicker?.key === linePickerKey &&
+                  !!subtitleLinePicker.lines?.length && (
+                    <div className={styles.linePicker}>
+                      {(() => {
+                        const lines = subtitleLinePicker.lines ?? []
+                        const at = subtitleLinePicker.at
+                        let nearest = -1
+                        lines.forEach((line, index) => {
+                          if (
+                            nearest < 0 ||
+                            Math.abs(line.shownAt - at) < Math.abs(lines[nearest].shownAt - at)
+                          ) {
+                            nearest = index
+                          }
+                        })
+                        return lines.map((line, index) => (
+                          <button
+                            key={`${line.start}-${index}`}
+                            ref={index === nearest ? nearestLineRef : undefined}
+                            type="button"
+                            className={styles.lineChoice}
+                            title={line.text}
+                            onClick={() => void syncSubtitleToLine(line, subtitleLinePicker.track)}
+                          >
+                            <span className={styles.lineChoiceTime}>
+                              {relativeLineTime(line.shownAt - at)}
+                            </span>
+                            <span className={styles.lineChoiceText}>{line.text}</span>
+                          </button>
+                        ))
+                      })()}
+                    </div>
+                  )}
 
                 {/* How they LOOK, as opposed to which track and when. Four
                     controls, applied as one command: the four are a single

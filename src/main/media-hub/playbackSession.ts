@@ -46,7 +46,7 @@ import { normalizeVideoScaling } from '../../shared/media-hub/videoScaling'
 import type { PlayerSessionMedia } from '../../shared/media-hub/player'
 import { subtitleProviderName } from '../../shared/media-hub/subtitleProviders'
 import { metadata } from './catalog'
-import { nextEpisodeInOrder } from '../../shared/media-hub/nextEpisode'
+import { nextEpisodeInOrder, type NextEpisodeRef } from '../../shared/media-hub/nextEpisode'
 import { hasAired } from '../../shared/media-hub/catalog-logic'
 import { reportPreparation } from './playbackProgress'
 import { captureThumbnail, mpvPath } from './mpv'
@@ -150,7 +150,36 @@ const playRequests = createSupersession()
 /** Starts a play:stream request. The check goes false once a newer request
  *  starts or playback is stopped. */
 export function beginPlayRequest(): () => boolean {
+  // A press of Next (or any other play) is what the prefetch was getting
+  // ready for: its connection is handed back now, not once a copy opens.
+  void prefetcher?.cancel()
   return playRequests.take()
+}
+
+/** The episode playing and the one after it, for the next-episode prefetch
+ *  (nextEpisodePrefetch.ts), bound to the open that announced them. */
+export interface NextEpisodeWatch {
+  media: PlayerSessionMedia
+  next: NextEpisodeRef
+  /** True while that open is still the one in the player. */
+  current: () => boolean
+  /** Whether the playing file is on disk from about here to its end. */
+  cachedToEnd: (seconds: number) => boolean
+}
+
+export interface NextEpisodePrefetcher {
+  watch(target: NextEpisodeWatch): void
+  /** Stops anything in flight; resolves once its writes have settled. */
+  cancel(): Promise<void>
+}
+
+/** Registered by nextEpisodePrefetch.ts rather than imported, which would be
+ *  a cycle: the prefetcher resolves and mints through torbox.ts, which opens
+ *  through this file. Null until registration, and in tests. */
+let prefetcher: NextEpisodePrefetcher | null = null
+
+export function setNextEpisodePrefetcher(next: NextEpisodePrefetcher | null): void {
+  prefetcher = next
 }
 let activeMediaTracks: MediaTracks = { video: [], audio: [], subtitle: [], probed: false }
 /** The external subtitle file (if any) written for the current title, deleted
@@ -373,7 +402,11 @@ export async function settleLanguageShortfall(
  * old show's next episode off the new one's card. Comparing identity first
  * makes that case a no-op instead.
  */
-async function resolveNextUp(media: PlayerSessionMedia | null): Promise<void> {
+async function resolveNextUp(
+  media: PlayerSessionMedia | null,
+  /** True while the open that asked is still the one in the player. */
+  stillOpen: () => boolean = () => true
+): Promise<void> {
   if (!media?.id || media.kind === 'movie') return
   if (!Number.isFinite(media.seasonNumber) || !Number.isFinite(media.episodeNumber)) return
   try {
@@ -406,6 +439,14 @@ async function resolveNextUp(media: PlayerSessionMedia | null): Promise<void> {
       return
     }
     pushSessionSnapshot({ ...current, nextUp: next })
+    if (stillOpen()) {
+      prefetcher?.watch({
+        media,
+        next,
+        current: stillOpen,
+        cachedToEnd: (seconds) => streamCache.isCachedToEnd(seconds)
+      })
+    }
   } catch {
     // Best-effort, like every other metadata read in this file. No next
     // episode simply means the post-play card does not appear, which is the
@@ -444,6 +485,11 @@ async function openPlayback(
   pendingReveal = null
   const current = (): boolean => open() && request()
   setPressure('playback', 'critical')
+  // A next-episode prefetch still writing must be done before the stream
+  // cache starts: when this IS that episode, the cache adopts the very
+  // session it was writing into, and the two use the same chunk names.
+  await prefetcher?.cancel()
+  assertCurrent(current)
   // Tier 1 skips the connect stage entirely — there is nothing to connect
   // to. Every byte is already on this disk, so this path works with the
   // network unplugged, which is the point of putting it first.
@@ -572,7 +618,7 @@ async function openPlayback(
     // Kitsu fetch in the cold one — and playback must never wait behind it.
     // Nothing needs the answer until the credits start, which is at minimum
     // most of an episode away.
-    void resolveNextUp(sessionMedia)
+    void resolveNextUp(sessionMedia, () => open() && openSequence === mine)
   }
   // Held: the overlay is not told which title this is until it goes on
   // screen. Its resume seek and bookmark saves key off that, and a copy that
@@ -634,6 +680,9 @@ export async function stopPlayback(deleteCache = false): Promise<void> {
   setPressure('playback', 'idle')
   activeCacheUrl = ''
   activeMediaTracks = { video: [], audio: [], subtitle: [], probed: false }
+  // Nothing is playing to get the next episode ready for. What it already
+  // wrote stays: a press of Next is often a stop and a play.
+  await prefetcher?.cancel()
   clearActiveSubtitle()
   // Unloads the title and closes the control overlay, which is also what
   // destroys mpv's embedded video window and reveals the app UI behind it. The

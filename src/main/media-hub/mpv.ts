@@ -395,7 +395,13 @@ export class MpvPlayer {
       // Standard's whole meaning is "whatever mpv itself would do for this
       // video output" (see shared/media-hub/videoScaling.ts). The presets
       // that do set filters do so after the load, in loadFile.
-      '--reset-on-next-file=scale,dscale,cscale',
+      //
+      // SUBTITLE TIMING too: a delay (or auto sync's speed) fitted to one
+      // file's subtitles is wrong for the next title's, and before this the
+      // next film opened with the last one's offset while the timing
+      // control said 0. A wake from rest reloads the same title and puts
+      // them back itself (playerBridge's hibernated).
+      '--reset-on-next-file=scale,dscale,cscale,sub-delay,sub-speed',
       // WINDOWING. mpv is EMBEDDED: --wid (appended below) makes it create a
       // WS_CHILD window inside the main BrowserWindow, so the video moves,
       // minimises, clips and alt-tabs with the app for free, and no window on
@@ -1000,6 +1006,109 @@ export async function captureThumbnail(
     const bytes = await fsp.readFile(target)
     if (!bytes.length) return null
     return `data:image/jpeg;base64,${bytes.toString('base64')}`
+  } catch {
+    return null
+  } finally {
+    await fsp.rm(target, { force: true }).catch(() => {})
+  }
+}
+
+/** Sample rate of captureAudioWindow's output. Speech detection needs
+ *  nothing above 8 kHz. */
+export const AUDIO_WINDOW_SAMPLE_RATE = 16000
+
+/**
+ * A stretch of one audio track as mono 16-bit PCM, via a throwaway second
+ * mpv — the same reasoning as captureThumbnail: the playing instance is
+ * never seeked or touched. Used by subtitle auto sync (subtitleSync.ts).
+ *
+ * Encode mode (`--o`) decodes as fast as the bytes arrive rather than in
+ * real time: three minutes of a 4K film's audio from the local cache came
+ * back in well under a second when measured, since only the audio is
+ * decoded.
+ *
+ * `centreOnly` keeps just the front-centre channel of a 5.1/7.1 track,
+ * which is where films put the dialogue; the score and effects mostly sit
+ * in the other five. It is a fixed filter string, never built from input.
+ *
+ * Returns whatever was decoded, possibly short of `length` (a `?cached=1`
+ * URL stops at the first byte not on disk), or null on a failure.
+ */
+export async function captureAudioWindow(
+  mpvExecutable: string,
+  url: string,
+  {
+    start,
+    length,
+    audioTrackId,
+    centreOnly,
+    timeout = 30000,
+    spawnImpl = spawn
+  }: {
+    start: number
+    length: number
+    audioTrackId: number
+    centreOnly: boolean
+    timeout?: number
+    spawnImpl?: typeof spawn
+  }
+): Promise<Int16Array | null> {
+  if (!mpvExecutable || !Number.isFinite(start) || start < 0) return null
+  if (!Number.isFinite(length) || length <= 0) return null
+  if (!Number.isInteger(audioTrackId) || audioTrackId < 1) return null
+  try {
+    assertPlayableUrl(url)
+  } catch {
+    return null
+  }
+  const target = path.join(
+    os.tmpdir(),
+    `r3-audio-${process.pid}-${crypto.randomBytes(6).toString('hex')}.raw`
+  )
+  try {
+    await new Promise<void>((resolve) => {
+      const child = spawnImpl(
+        mpvExecutable,
+        [
+          '--no-config',
+          '--load-scripts=no',
+          '--ytdl=no',
+          '--really-quiet',
+          '--no-video',
+          '--no-sub',
+          `--aid=${audioTrackId}`,
+          `--start=${start.toFixed(2)}`,
+          `--length=${length.toFixed(2)}`,
+          ...(centreOnly ? ['--af=lavfi=[pan=mono|c0=FC]'] : []),
+          '--audio-channels=mono',
+          `--audio-samplerate=${AUDIO_WINDOW_SAMPLE_RATE}`,
+          '--audio-format=s16',
+          '--of=s16le',
+          '--oac=pcm_s16le',
+          `--o=${target}`,
+          url
+        ],
+        { windowsHide: true, stdio: 'ignore' }
+      )
+      // A timeout keeps what was written so far: a slow read is still
+      // worth lining up against, the caller decides if it is enough.
+      const timer = setTimeout(() => {
+        child.kill()
+        resolve()
+      }, timeout)
+      const done = (): void => {
+        clearTimeout(timer)
+        resolve()
+      }
+      child.once('error', done)
+      child.once('exit', done)
+    })
+    const bytes = await fsp.readFile(target).catch(() => null)
+    if (!bytes || bytes.length < 2) return null
+    // Copied out rather than viewed: a Buffer's byteOffset need not be even.
+    const samples = new Int16Array(Math.floor(bytes.length / 2))
+    for (let i = 0; i < samples.length; i++) samples[i] = bytes.readInt16LE(i * 2)
+    return samples
   } catch {
     return null
   } finally {

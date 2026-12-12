@@ -26,7 +26,10 @@ import {
   type PlayerSessionSnapshot,
   type PlayerStatePatch,
   type PlayerUiEvent,
-  type PlayerVideoFacts
+  type PlayerVideoFacts,
+  type SubtitleLineChoice,
+  type SubtitleSyncOutcome,
+  type SubtitleSyncProblem
 } from '../../shared/media-hub/player'
 import { MEDIA_HUB_CHANNELS } from '../../shared/media-hub/ipc-channels'
 import {
@@ -69,7 +72,9 @@ import { logError } from './logger'
 import { reportProblem } from './feedback/reporter'
 import { readSettings, writeSettings } from './settingsStore'
 import {
+  AUDIO_WINDOW_SAMPLE_RATE,
   MpvPlayer,
+  captureAudioWindow,
   mpvPath,
   mpvTrackIdForOrdinal,
   ordinalForMpvTrackId,
@@ -98,6 +103,15 @@ import {
 } from './mpvEmbed'
 import { getActiveWindow, sendToRenderer } from './rendererBridge'
 import { createPlayerRest } from './playerRest'
+import { isOwnCacheUrl } from './streamCache'
+import {
+  alignSubtitles,
+  cuesNear,
+  isTrustworthyAlignment,
+  parseSubtitleCues,
+  speechLevels,
+  type SubtitleCue
+} from './subtitleSync'
 import {
   mainWindowFullscreenTarget,
   setMainWindowFullscreen,
@@ -237,6 +251,10 @@ let hibernated: {
   /** Subtitle files added during playback (a fetched .srt), in the order
    *  they were added, so they land on the same track ids again. */
   externalSubtitles: string[]
+  /** Subtitle timing: mpv resets both on every load (see mpv.ts's
+   *  --reset-on-next-file), and the reload on wake is a load. */
+  subtitleDelay: number | undefined
+  subtitleSpeed: number | undefined
 } | null = null
 
 /** The still shown while hibernated, for an overlay created afterwards. */
@@ -307,10 +325,12 @@ async function captureRestingFrame(): Promise<string | null> {
 async function hibernatePlayer(isCurrent: () => boolean): Promise<void> {
   const load = lastLoad
   if (!load) return
-  const [aid, sid, trackList] = await Promise.all([
+  const [aid, sid, trackList, subtitleDelay, subtitleSpeed] = await Promise.all([
     player.get<MpvTrackId>('aid').catch(() => undefined),
     player.get<MpvTrackId>('sid').catch(() => undefined),
-    player.get<unknown[]>('track-list').catch(() => [])
+    player.get<unknown[]>('track-list').catch(() => []),
+    player.get<number>('sub-delay').catch(() => undefined),
+    player.get<number>('sub-speed').catch(() => undefined)
   ])
   const externalSubtitles = (Array.isArray(trackList) ? trackList : [])
     .map((track) => track as { type?: unknown; external?: unknown; 'external-filename'?: unknown })
@@ -328,7 +348,9 @@ async function hibernatePlayer(isCurrent: () => boolean): Promise<void> {
     position: lastTimePos,
     aid,
     sid,
-    externalSubtitles
+    externalSubtitles,
+    subtitleDelay,
+    subtitleSpeed
   }
   queuePatch({ restingFrame }, true)
   // `stop` frees the demuxer and the decoder and destroys the video child;
@@ -375,6 +397,12 @@ async function wakePlayer(isCurrent: () => boolean): Promise<void> {
     }
     if (saved.aid !== undefined) await player.set('aid', saved.aid).catch(() => {})
     if (saved.sid !== undefined) await player.set('sid', saved.sid).catch(() => {})
+    if (typeof saved.subtitleSpeed === 'number') {
+      await player.set('sub-speed', saved.subtitleSpeed).catch(() => {})
+    }
+    if (typeof saved.subtitleDelay === 'number') {
+      await player.set('sub-delay', saved.subtitleDelay).catch(() => {})
+    }
     // The still stays up until the real picture is under it.
     await firstFrame.catch(() => {})
   } catch (error) {
@@ -653,6 +681,13 @@ export function pushSessionSnapshot(snapshot: PlayerSessionSnapshot): void {
   sendToPlayerOverlay(MEDIA_HUB_CHANNELS.playerSession, snapshot)
 }
 
+/** Where the title playing is and how long it is, straight from mpv's
+ *  observers — 0 for either while nothing has been reported. Read by the
+ *  next-episode prefetch, which waits for the last minutes of an episode. */
+export function playbackClock(): { position: number; duration: number } {
+  return { position: lastTimePos, duration: lastDuration }
+}
+
 export function getSessionSnapshot(): PlayerSessionSnapshot | null {
   return sessionSnapshot
 }
@@ -854,6 +889,16 @@ async function attachObservers(): Promise<void> {
   await player
     .observe('audio-delay', (value) => {
       if (typeof value === 'number') queuePatch({ audioDelay: value })
+    })
+    .catch(() => {})
+  await player
+    .observe('sub-delay', (value) => {
+      if (typeof value === 'number') queuePatch({ subtitleDelay: value })
+    })
+    .catch(() => {})
+  await player
+    .observe('sub-speed', (value) => {
+      if (typeof value === 'number') queuePatch({ subtitleSpeed: value })
     })
     .catch(() => {})
 
@@ -1220,6 +1265,7 @@ export async function startPlayerSession(
   delete sessionOptions.startSeconds
   delete sessionOptions.held
   lastLoad = { url, options: sessionOptions, retried: false }
+  subtitleTimingByTrack.clear()
   if (hangRecoveredUrl && hangRecoveredUrl !== url) hangRecoveredUrl = ''
   // The picture facts start empty for every title, not only after a full
   // stop: mpv is kept across consecutive titles, and a property the next
@@ -1329,6 +1375,7 @@ export async function stopPlayerSession(): Promise<void> {
   lastTimePos = 0
   lastDuration = 0
   lastLoad = null
+  subtitleTimingByTrack.clear()
   videoFacts = {}
   closePlayerOverlay()
   // `stop` destroys mpv's embedded child window (verified in the spike), which
@@ -1356,7 +1403,9 @@ export async function shutdownPlayer(): Promise<void> {
 export async function addSubtitleFileToPlayer(filePath: string): Promise<number> {
   if (!player.running) throw new Error('No title is currently playing.')
   await rest.ensureAwake()
+  await rememberSubtitleTiming()
   await player.command('sub-add', filePath, 'select')
+  await resetSubtitleTiming()
   // Report which ordinal it landed on so the menu can mark it active
   // immediately, rather than waiting for the observed track-list push.
   const sid = await player.get('sid').catch(() => undefined)
@@ -1502,10 +1551,262 @@ async function saveScreenshot(): Promise<string> {
   return filePath
 }
 
+/** How far either way the subtitle timing may be set, in seconds. Wider
+ *  than auto sync's own search (±90 s), so a manual nudge can carry on past
+ *  where it landed. */
+const SUBTITLE_DELAY_LIMIT = 300
+
+/** A downloaded subtitle file is a few hundred KB; anything near this is
+ *  not one. */
+const MAX_SUBTITLE_FILE_BYTES = 10 * 1024 * 1024
+
+/** Auto sync listens from this far behind the playhead, for this long — so
+ *  mostly to what was just watched, which is on disk, plus a little ahead.
+ *  Three minutes, because measured across a whole film a two-minute stretch
+ *  still picked a wrong shift now and then (with a confident score), and a
+ *  three-minute one never did. */
+const AUTO_SYNC_BEHIND_SECONDS = 160
+const AUTO_SYNC_LISTEN_SECONDS = 180
+/** Less than this decoded (the start of a stream still downloading) and
+ *  there is not enough to line up against. */
+const AUTO_SYNC_MIN_AUDIO_SECONDS = 90
+
+/** "Sync to a line": a person taps a line a moment after hearing it start. */
+const LINE_REACTION_SECONDS = 0.4
+
+/** The file last read, so the line list does not re-read it on every open. */
+let cueCache: { file: string; mtimeMs: number; size: number; cues: SubtitleCue[] } | null = null
+
+/**
+ * The timing each subtitle track was left at in this title, keyed by
+ * subtitleTrackKey. mpv's sub-delay and sub-speed are player-wide, not per
+ * track, so without this a fit for a downloaded file (a 25 fps speed
+ * correction is ~150 s by the hour mark) landed on an embedded track the
+ * moment it was picked. Switching saves the old track's timing and puts back
+ * the new one's (or none). Cleared with each new title.
+ */
+const subtitleTimingByTrack = new Map<string, { delay: number; speed: number }>()
+
+function subtitleTrackKey(identity: { sid: number; file: string }): string {
+  return `${identity.sid}:${identity.file}`
+}
+
+/** Saves the timing of the track that is on, before it is switched away. */
+async function rememberSubtitleTiming(): Promise<void> {
+  const identity = await selectedSubtitleIdentity()
+  if (!identity) return
+  const [delay, speed] = await Promise.all([
+    player.get<number>('sub-delay').catch(() => undefined),
+    player.get<number>('sub-speed').catch(() => undefined)
+  ])
+  if (typeof delay === 'number' && typeof speed === 'number') {
+    subtitleTimingByTrack.set(subtitleTrackKey(identity), { delay, speed })
+  }
+}
+
+/** Puts back the timing saved for the track now on, or none. Off leaves the
+ *  timing alone: there is nothing on screen for it to apply to. */
+async function restoreSubtitleTiming(): Promise<void> {
+  const identity = await selectedSubtitleIdentity()
+  if (!identity) return
+  const saved = subtitleTimingByTrack.get(subtitleTrackKey(identity)) ?? { delay: 0, speed: 1 }
+  await player.set('sub-speed', saved.speed).catch(() => {})
+  await player.set('sub-delay', saved.delay).catch(() => {})
+}
+
+/** A new subtitle file has its own timing: whatever was fitted to the last
+ *  one (by hand or by auto sync) does not carry over to it. */
+async function resetSubtitleTiming(): Promise<void> {
+  await player.set('sub-speed', 1).catch(() => {})
+  await player.set('sub-delay', 0).catch(() => {})
+}
+
+type SelectedSubtitle =
+  | { ok: true; sid: number; file: string; cues: SubtitleCue[] }
+  | { ok: false; problem: SubtitleSyncProblem }
+
+/** Which subtitle is on: its track id and, for a file, the file. */
+async function selectedSubtitleIdentity(): Promise<{ sid: number; file: string } | null> {
+  const [sid, trackList] = await Promise.all([
+    player.get('sid').catch(() => undefined),
+    player.get<unknown[]>('track-list').catch(() => [])
+  ])
+  if (typeof sid !== 'number') return null
+  const track = (Array.isArray(trackList) ? trackList : [])
+    .map((entry) => entry as { type?: unknown; id?: unknown; 'external-filename'?: unknown })
+    .find((entry) => entry.type === 'sub' && entry.id === sid)
+  return track ? { sid, file: String(track['external-filename'] ?? '') } : null
+}
+
+/**
+ * The lines of the subtitle track that is on, read from its file. Only a
+ * file added to mpv has one; a track inside the video is already timed for
+ * it, and is reported as such rather than read out of the container.
+ */
+async function selectedSubtitleCues(): Promise<SelectedSubtitle> {
+  const [sid, trackList] = await Promise.all([
+    player.get('sid').catch(() => undefined),
+    player.get<unknown[]>('track-list').catch(() => [])
+  ])
+  if (typeof sid !== 'number') return { ok: false, problem: 'no-subtitle' }
+  const track = (Array.isArray(trackList) ? trackList : [])
+    .map(
+      (entry) =>
+        entry as { type?: unknown; id?: unknown; external?: unknown; 'external-filename'?: unknown }
+    )
+    .find((entry) => entry.type === 'sub' && entry.id === sid)
+  if (!track) return { ok: false, problem: 'no-subtitle' }
+  if (track.external !== true) return { ok: false, problem: 'embedded' }
+  const file = String(track['external-filename'] ?? '')
+  try {
+    const stat = await fs.promises.stat(file)
+    if (!stat.isFile() || stat.size > MAX_SUBTITLE_FILE_BYTES) {
+      return { ok: false, problem: 'unreadable' }
+    }
+    if (
+      cueCache &&
+      cueCache.file === file &&
+      cueCache.mtimeMs === stat.mtimeMs &&
+      cueCache.size === stat.size
+    ) {
+      return { ok: true, sid, file, cues: cueCache.cues }
+    }
+    const cues = parseSubtitleCues(await fs.promises.readFile(file, 'utf8'))
+    if (cues.length === 0) return { ok: false, problem: 'unreadable' }
+    cueCache = { file, mtimeMs: stat.mtimeMs, size: stat.size, cues }
+    return { ok: true, sid, file, cues }
+  } catch {
+    return { ok: false, problem: 'unreadable' }
+  }
+}
+
+/**
+ * Auto sync: listens to the three minutes around the playhead through a
+ * second, hidden mpv (the film keeps playing), lines the selected subtitle
+ * file up against the talking in it, and applies the result. See
+ * subtitleSync.ts for how, and for the measurements behind the limits.
+ */
+async function autoSyncSubtitles(): Promise<SubtitleSyncOutcome> {
+  const load = lastLoad
+  if (!load) throw new Error('No title is currently playing.')
+  const selected = await selectedSubtitleCues()
+  if (!selected.ok) return selected
+  const [aid, trackList, timePos] = await Promise.all([
+    player.get('aid').catch(() => undefined),
+    player.get<unknown[]>('track-list').catch(() => []),
+    player.get<number>('time-pos').catch(() => undefined)
+  ])
+  if (typeof aid !== 'number') return { ok: false, problem: 'no-audio' }
+  const audioTrack = (Array.isArray(trackList) ? trackList : [])
+    .map((entry) => entry as MpvTrackListEntry)
+    .find((entry) => entry.type === 'audio' && entry.id === aid)
+  const channels = Number(audioTrack?.['demux-channel-count'])
+  const at = typeof timePos === 'number' ? timePos : lastTimePos
+  const start = Math.max(0, at - AUTO_SYNC_BEHIND_SECONDS)
+  // `?cached=1` (the thumbnail reader's mark): read only what is already on
+  // disk, so listening never pulls the download away from the playhead. A
+  // read that reaches past it simply ends there.
+  const url = isOwnCacheUrl(load.url) && !load.url.includes('?') ? `${load.url}?cached=1` : load.url
+  const samples = await captureAudioWindow(mpvPath, url, {
+    start,
+    length: AUTO_SYNC_LISTEN_SECONDS,
+    audioTrackId: aid,
+    centreOnly: channels >= 6
+  })
+  if (lastLoad !== load) throw new Error('The title changed while listening.')
+  // Another subtitle picked or downloaded while this listened: the fit is
+  // for the old one's lines, and applying it would put the new one out.
+  const now = await selectedSubtitleIdentity()
+  if (!now || now.sid !== selected.sid || now.file !== selected.file) {
+    return { ok: false, problem: 'subtitle-changed' }
+  }
+  if (!samples || samples.length < AUTO_SYNC_MIN_AUDIO_SECONDS * AUDIO_WINDOW_SAMPLE_RATE) {
+    return { ok: false, problem: 'not-enough-audio' }
+  }
+  const alignment = alignSubtitles(speechLevels(samples, AUDIO_WINDOW_SAMPLE_RATE), selected.cues, {
+    windowStart: start
+  })
+  // Kept in the app log: a report of "auto sync got it wrong" is only
+  // answerable with the numbers it went by.
+  logError(
+    'media-hub:player:subtitle-sync',
+    new Error(
+      alignment
+        ? `fit at ${at.toFixed(1)}s: delay ${alignment.delay.toFixed(2)}s, ` +
+            `speed ${alignment.speed.toFixed(5)}, ${alignment.linesHeard} lines, ` +
+            `confidence ${alignment.confidence.toFixed(2)}, contrast ${alignment.contrast.toFixed(2)}`
+        : `no fit at ${at.toFixed(1)}s (${(samples.length / AUDIO_WINDOW_SAMPLE_RATE).toFixed(0)}s heard)`
+    )
+  )
+  if (!alignment || !isTrustworthyAlignment(alignment)) {
+    return { ok: false, problem: 'not-enough-talking' }
+  }
+  // The hidden mpv heard the soundtrack as it is in the file; the person
+  // hears it shifted by the audio delay they set (positive: later). The
+  // lines have to follow the dialogue they hear, so the shift is added.
+  const audioDelay = await player.get<number>('audio-delay').catch(() => 0)
+  const delay = clamp(
+    alignment.delay + (Number.isFinite(audioDelay) ? audioDelay : 0),
+    -SUBTITLE_DELAY_LIMIT,
+    SUBTITLE_DELAY_LIMIT
+  )
+  await player.set('sub-speed', alignment.speed)
+  await player.set('sub-delay', delay)
+  return {
+    ok: true,
+    delay,
+    speed: alignment.speed,
+    linesHeard: alignment.linesHeard
+  }
+}
+
+/** The lines around the playhead, as they are timed now, for "Sync to a
+ *  line". Wide either way, since the point is that the timing is off. */
+async function subtitleLines(): Promise<{
+  subtitleLines?: SubtitleLineChoice[]
+  subtitleLinesTrack?: string
+  subtitleLinesProblem?: SubtitleSyncProblem
+}> {
+  const selected = await selectedSubtitleCues()
+  if (!selected.ok) return { subtitleLinesProblem: selected.problem }
+  const [timePos, delay, speed] = await Promise.all([
+    player.get<number>('time-pos').catch(() => undefined),
+    player.get<number>('sub-delay').catch(() => 0),
+    player.get<number>('sub-speed').catch(() => 1)
+  ])
+  const at = typeof timePos === 'number' ? timePos : lastTimePos
+  const lines = cuesNear(selected.cues, at, { speed, delay, before: 90, after: 90 })
+  return {
+    subtitleLines: lines.map((cue) => ({
+      start: cue.start,
+      shownAt: speed * cue.start + delay,
+      text: cue.text
+    })),
+    subtitleLinesTrack: subtitleTrackKey(selected)
+  }
+}
+
+/** Sets the delay so the line timed `start` in the file is shown now —
+ *  only while the track the line came from (`track`, from subtitleLines) is
+ *  still the one on, since a line's time means nothing for another file. */
+async function syncSubtitleToLine(start: number, track: string): Promise<void> {
+  const identity = await selectedSubtitleIdentity()
+  if (!identity || subtitleTrackKey(identity) !== track) {
+    throw new Error('The subtitle changed. Open the line list again.')
+  }
+  const [timePos, speed] = await Promise.all([
+    player.get<number>('time-pos'),
+    player.get<number>('sub-speed').catch(() => 1)
+  ])
+  if (typeof timePos !== 'number') throw new Error('No title is currently playing.')
+  const delay = timePos - LINE_REACTION_SECONDS - speed * start
+  await player.set('sub-delay', clamp(delay, -SUBTITLE_DELAY_LIMIT, SUBTITLE_DELAY_LIMIT))
+}
+
 /** What a command handed back beyond the bare acknowledgement — currently
  *  only screenshot's saved path, which the overlay needs to build its own
  *  toast (see registerPlayerIpc). Every other case returns nothing. */
-type PlayerCommandOutcome = { path?: string } | void
+type PlayerCommandOutcome = Omit<PlayerCommandResult, 'ok'> | void
 
 /** Every value below is renderer-supplied and therefore untrusted, even though
  *  the renderer is our own — the IPC surface is the boundary, not the intent of
@@ -1549,7 +1850,9 @@ async function runCommand(command: PlayerCommand): Promise<PlayerCommandOutcome>
       return
     case 'set-subtitle-track':
       noteSubtitleChoice()
+      await rememberSubtitleTiming()
       await player.set('sid', mpvTrackIdForOrdinal(Number(command.ordinal)))
+      await restoreSubtitleTiming()
       return
     case 'set-volume': {
       const volume = Number(command.volume)
@@ -1577,13 +1880,42 @@ async function runCommand(command: PlayerCommand): Promise<PlayerCommandOutcome>
       const root = path.resolve(subtitleCacheRoot())
       const withinRoot = resolved === root || resolved.startsWith(root + path.sep)
       if (!withinRoot) throw new Error('Refusing to load a subtitle from outside the cache.')
+      await rememberSubtitleTiming()
       await player.command('sub-add', resolved, 'select')
+      await resetSubtitleTiming()
       return
     }
     case 'set-subtitle-delay': {
       const seconds = Number(command.seconds)
       if (!Number.isFinite(seconds)) throw new Error('Invalid subtitle delay.')
-      await player.set('sub-delay', clamp(seconds, -60, 60))
+      await player.set('sub-delay', clamp(seconds, -SUBTITLE_DELAY_LIMIT, SUBTITLE_DELAY_LIMIT))
+      return
+    }
+    case 'nudge-subtitle-delay': {
+      const seconds = Number(command.seconds)
+      if (!Number.isFinite(seconds) || Math.abs(seconds) > SUBTITLE_DELAY_LIMIT) {
+        throw new Error('Invalid subtitle delay.')
+      }
+      // mpv's `add` reads and writes in one step on its side, so presses
+      // arriving back to back stack instead of racing a read here.
+      await player.command('add', 'sub-delay', seconds)
+      const delay = await player.get<number>('sub-delay').catch(() => 0)
+      if (Math.abs(delay) > SUBTITLE_DELAY_LIMIT) {
+        await player.set('sub-delay', clamp(delay, -SUBTITLE_DELAY_LIMIT, SUBTITLE_DELAY_LIMIT))
+      }
+      return
+    }
+    case 'auto-sync-subtitles':
+      return { subtitleSync: await autoSyncSubtitles() }
+    case 'subtitle-lines':
+      return await subtitleLines()
+    case 'reset-subtitle-timing':
+      await resetSubtitleTiming()
+      return
+    case 'sync-subtitle-to-line': {
+      const start = Number(command.start)
+      if (!Number.isFinite(start) || start < 0) throw new Error('Invalid subtitle line.')
+      await syncSubtitleToLine(start, String(command.track))
       return
     }
     case 'set-audio-delay': {
@@ -1798,7 +2130,7 @@ export function registerPlayerIpc(options: RegisterPlayerIpcOptions): void {
       }
       if (!player.running) throw new Error('No title is currently playing.')
       const outcome = await runCommand(command)
-      return { ok: true, ...(outcome?.path ? { path: outcome.path } : {}) }
+      return { ...(outcome ?? {}), ok: true }
     }
   )
 
@@ -1824,7 +2156,19 @@ export function registerPlayerIpc(options: RegisterPlayerIpcOptions): void {
  *  "unchanged". */
 async function currentState(): Promise<PlayerStatePatch> {
   if (!player.running) return {}
-  const [timePos, duration, paused, volume, speed, aid, sid, cache] = await Promise.all([
+  const [
+    timePos,
+    duration,
+    paused,
+    volume,
+    speed,
+    aid,
+    sid,
+    cache,
+    audioDelay,
+    subtitleDelay,
+    subtitleSpeed
+  ] = await Promise.all([
     player.get<number>('time-pos').catch(() => undefined),
     player.get<number>('duration').catch(() => undefined),
     player.get<boolean>('pause').catch(() => undefined),
@@ -1832,7 +2176,13 @@ async function currentState(): Promise<PlayerStatePatch> {
     player.get<number>('speed').catch(() => undefined),
     player.get('aid').catch(() => undefined),
     player.get('sid').catch(() => undefined),
-    player.get<number>('demuxer-cache-duration').catch(() => undefined)
+    player.get<number>('demuxer-cache-duration').catch(() => undefined),
+    // The timing too: an overlay reloaded after a crash otherwise reads
+    // "On time" over a delay mpv is still applying, since the observers only
+    // report the next change.
+    player.get<number>('audio-delay').catch(() => undefined),
+    player.get<number>('sub-delay').catch(() => undefined),
+    player.get<number>('sub-speed').catch(() => undefined)
   ])
   const patch: PlayerStatePatch = {}
   if (typeof timePos === 'number') patch.timePos = timePos
@@ -1843,6 +2193,9 @@ async function currentState(): Promise<PlayerStatePatch> {
   if (aid !== undefined) patch.audioOrdinal = ordinalForMpvTrackId(aid)
   if (sid !== undefined) patch.subtitleOrdinal = ordinalForMpvTrackId(sid)
   if (typeof cache === 'number') patch.cacheAheadSeconds = cache
+  if (typeof audioDelay === 'number') patch.audioDelay = audioDelay
+  if (typeof subtitleDelay === 'number') patch.subtitleDelay = subtitleDelay
+  if (typeof subtitleSpeed === 'number') patch.subtitleSpeed = subtitleSpeed
   Object.assign(patch, picturePatch(pictureSettings))
   // Read from this module, not from mpv: applyFitMode is the only writer of
   // either underlying property, so this value is the authority on which of the

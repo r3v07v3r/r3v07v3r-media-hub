@@ -332,7 +332,7 @@ function dedupeByInfoHash(streams: StreamCandidate[]): StreamCandidate[] {
   return result
 }
 
-interface StreamResolvePayload {
+export interface StreamResolvePayload {
   type: string
   id: string
   /** The catalog title being searched for — optional (older callers/tests
@@ -540,6 +540,465 @@ function rejectedCopies(type: string, id: string): Set<string> {
   return new Set(getDatabase().getCache<string[]>(rejectedCopiesKey(type, id)) ?? [])
 }
 
+/**
+ * stream:resolve — which copies of a title to play, best first. Shared by
+ * the IPC handler and the next-episode prefetch, so the copy warmed ahead of
+ * time is the one a press of Next would have been given anyway, through the
+ * same tiers, wrong-copy bans and source gates.
+ */
+export async function resolveStreams(payload: StreamResolvePayload): Promise<StreamResolveResult> {
+  const { type, title, altTitles } = payload
+  const id = streamAddressFor(type, payload.id, payload.cacheKey?.seasonNumber)
+  // Every name the title goes by, for the guards below: what the
+  // renderer sent, plus what the cached record knows (an index-backed
+  // card carries no originalTitle, and a romaji-named release must
+  // still pass the guard). Empty means no title guard at all, exactly
+  // as an absent `title` always has.
+  const titles = knownTitles(type, showKey(type, id), [
+    title,
+    ...(Array.isArray(altTitles) ? altTitles : [])
+  ])
+  const auth = getTorBoxToken()
+  const mediaServer = mediaServerConfig()
+  const preferences = readSettings()
+  const limits = {
+    maxResolution: Number(preferences.maxStreamResolution) || 0,
+    maxSizeGb: Number(preferences.maxStreamSizeGb) || 0
+  }
+  const sourcePreference = resolveSourcePreference(preferences.sourcePreference)
+  // v2 -> v3: the answer now depends on the source preference and on
+  // which server is configured, so both join the key. Without them a
+  // person who switches preference, or points at a different server,
+  // keeps being served the previous answer for an hour.
+  // v4 -> v5: a Balanced answer used to be whatever the media server
+  // had; it can now be a TorBox copy that outclasses it, so a Balanced
+  // answer cached under v4 means something different.
+  const key =
+    `stream:v5:${type}:${id}:${limits.maxResolution}:${limits.maxSizeGb}` +
+    `:${sourcePreference}:${jellyfinFingerprint(mediaServer)}:${lanCacheFingerprint()}`
+  const db = getDatabase()
+  const audioLanguage = preferences.audioLanguage || 'en'
+  // The group that played the previous episode of this show, if any —
+  // see SAME_RELEASE_GROUP_BONUS in core.ts.
+  const preferredGroup = getDatabase().getCache<string>(releaseGroupMemoKey(type, id)) ?? null
+  // Every shortcut below hands back ONE copy, chosen before anyone knew
+  // what was in it. When THAT copy is known to lack the wanted audio, it
+  // must not end the search: only a real search has others to try.
+  // Judged per copy, not per episode — an English copy opened once says
+  // nothing about the Japanese one a shortcut hands back now.
+  const findings = languageFindings(type, id)
+  // A copy the person turned away is treated like one without the audio
+  // everywhere below — it never ends the search — and is then dropped
+  // from the answer altogether (see withoutRejected).
+  const rejected = rejectedCopies(type, id)
+  const isRejected = (stream: StreamCandidate): boolean => rejected.has(sourceKey(stream))
+  const knownToLack = (stream: StreamCandidate | null | undefined): boolean =>
+    Boolean(stream && (findings[sourceKey(stream)]?.audio === false || isRejected(stream)))
+  const withoutRejected = (result: StreamResolveResult): StreamResolveResult => {
+    if (!rejected.size || !result.streams.some(isRejected)) return result
+    const streams = result.streams.filter((stream) => !isRejected(stream))
+    return { ...result, streams, best: streams[0] ?? null }
+  }
+
+  // The group memo is not part of the key, on purpose: it changes
+  // whenever another episode of the show plays from a different group,
+  // and keying on it would throw away a search that is still right. A
+  // cached answer was RANKED without it, though, so a replay or a
+  // previously resolved episode never saw the same-group bonus.
+  // Re-ranking is a sort, not a search — every cached answer served
+  // from here (the hour-fresh one below, and the expired one the catch
+  // at the end falls back to) goes through this instead.
+  const withGroupMemo = (result: StreamResolveResult): StreamResolveResult => {
+    if (!preferredGroup || result.streams.length < 2) return result
+    const reranked = rankSafeStreams(result.streams, audioLanguage, limits, sourcePreference, {
+      preferredGroup
+    })
+    return reranked.length ? { ...result, streams: reranked, best: reranked[0] } : result
+  }
+
+  // The tiers that need no credentials: this disk (tier 1), the
+  // hour-cached answer, the paired cache daemon (tier 2). Their order,
+  // and why each sits where it does, is answerFromCacheTiers' own —
+  // held in streamTierRules so tests can pin it.
+  const answer = await answerFromCacheTiers(
+    {
+      torbox: Boolean(auth),
+      mediaServer: Boolean(mediaServer),
+      lanCache: isLanCacheConnected()
+    },
+    limits.maxResolution,
+    {
+      // Each tier misses on a rejected copy rather than answering with
+      // it, so the tiers after it still get their turn.
+      local: async () => {
+        const cached = await findLocalCacheCandidate(cacheMetaFor(payload, title))
+        if (!cached) return null
+        const asStream = { cacheToken: cached.token, cacheSourceRef: cached.sourceRef }
+        return isRejected(asStream as StreamCandidate) ? null : cached
+      },
+      // Fast path 1: an identical resolve (same title/episode, same
+      // quality/size limits) already ran within the last hour. The answer
+      // was already being cached below — it just was never actually READ
+      // here, only ever pulled as a last-resort fallback when the fresh
+      // search below threw. That's the actual reason replaying or resuming
+      // something just watched re-ran the full two-addon search plus a
+      // TorBox checkcached call every single time, instead of reusing an
+      // answer that hadn't changed.
+      recent: () => {
+        const recent = db.getCache<StreamResolveResult>(key)
+        if (!recent) return null
+        const usable = withoutRejected(recent)
+        return usable.best ? withGroupMemo(usable) : null
+      },
+      lan: async () => {
+        const meta = cacheMetaFor(payload, title)
+        // Must match the key the feeder queued (wantedList.ts
+        // lanCacheContentKey), so anime drops its season here too —
+        // and is filed under the season's own Kitsu id, the one `id`
+        // now names, or a later season shares the first one's keys.
+        const lanKey = meta
+          ? lanCacheContentKey({
+              catalogId: type === 'anime' ? showKey(type, id) : (meta.catalogId ?? ''),
+              kind: type,
+              seasonNumber: meta.seasonNumber,
+              episodeNumber: meta.episodeNumber
+            })
+          : ''
+        const candidate = await findLanCacheCandidate(lanKey)
+        return candidate && !isRejected(candidate) ? candidate : null
+      },
+      rankLan: (candidate) => rankSafeStreams([candidate], audioLanguage, limits, sourcePreference)
+    }
+  )
+  // A fresh search still keeps what the shortcuts found. With no source
+  // to search, or a search that finds nothing or fails, that copy is
+  // still the answer — an episode on this disk must replay offline.
+  const fresh = payload.fresh === true || knownToLack(answer?.result.best)
+  if (answer && (!fresh || (!auth && !mediaServer))) {
+    if (answer.remember) db.putCache(key, answer.result, 60 * 60 * 1000)
+    return withoutRejected({ ...answer.result, shortcut: true })
+  }
+  const shortcut = (answer?.result.streams ?? []).filter((stream) => !isRejected(stream))
+
+  const search = async (): Promise<StreamResolveResult> => {
+    // Both credential-free tiers have missed, so from here on a source
+    // is needed. Either alone is a complete configuration; only having
+    // neither is an error, and it names both so the message is
+    // actionable for whichever one the person meant to set up.
+    if (!auth && !mediaServer) throw new Error(NO_PLAYBACK_SOURCE_MESSAGE)
+
+    // Asked BEFORE the remembered-stream path below, not after.
+    //
+    // `laststream` records where a title played FROM last time, with a
+    // 14-day life and no knowledge of the source. Consulting it first
+    // meant that for any title played via TorBox in the last fortnight,
+    // a newly connected media server was never asked at all — the whole
+    // feature silently did nothing until those entries aged out.
+    // Confirmed live: 29 live movie/series entries, every one TorBox,
+    // and not a single stream:v3 row ever written.
+    //
+    // The server is one LAN request and usually answers in milliseconds,
+    // so giving it first refusal costs nothing when it does not have the
+    // title, and the remembered TorBox stream is still right there
+    // underneath when it does not.
+    const localLookup = findMediaServerCandidate(id, titles)
+
+    // A local copy that already satisfies the person's quality ceiling
+    // can end the search here — no checkcached round-trip, no add-on
+    // calls, and no remembered-stream lookup. This is the slow-connection
+    // payoff: resolution drops from seconds to a single LAN request.
+    //
+    // Whether it does is mediaServerCopyEndsSearch's call: always on
+    // prefer-local, never on prefer-quality, and on Balanced only when no
+    // remote copy the limits allow could outrank it. Balanced used to end
+    // here on any usable local copy, which made it Media server under
+    // another name. With no TorBox token there is nothing else to ask, so
+    // a usable copy ends the search whatever that rule says.
+    //
+    // prefer-quality with TorBox connected skips the block entirely, so
+    // the add-on calls below never queue behind the media server there.
+    //
+    // A Balanced copy that does not end the search is kept: it competes
+    // with what TorBox has further down, and it is still the answer if
+    // that search fails.
+    let deferredLocal: StreamCandidate[] = []
+    // Without a TorBox token the media server is the only source there is,
+    // so it is asked on Best quality too. It used to be skipped there, and
+    // a title the server held came back as "no sources".
+    if (sourcePreference !== 'prefer-quality' || !auth) {
+      const local = await localLookup
+      const acceptable = local && rankSafeStreams([local], audioLanguage, limits, sourcePreference)
+      if (acceptable?.length) {
+        if (
+          !auth ||
+          // A fresh search is for finding OTHER copies; the server's one
+          // competes with them below instead of ending the search.
+          (!fresh &&
+            !knownToLack(acceptable[0]) &&
+            mediaServerCopyEndsSearch(
+              sourcePreference,
+              streamResolution(acceptable[0]),
+              limits.maxResolution
+            ))
+        ) {
+          const result: StreamResolveResult = { streams: acceptable, best: acceptable[0] }
+          db.putCache(key, result, 60 * 60 * 1000)
+          return { ...result, shortcut: true }
+        }
+        deferredLocal = acceptable
+      }
+    }
+
+    // Fast path 2: the stream that actually played last time for this
+    // exact title/episode — regardless of how long ago, up to
+    // LAST_STREAM_TTL_MS — re-verified with a single-hash checkcached
+    // (cheap: one TorBox call, no P2P add-ons at all) rather than trusted
+    // blindly, since TorBox's cache or the person's own quality/size
+    // limits can both have moved on since. This is the "remember where
+    // it played from last and try that first" path.
+    const remembered = db.getCache<StreamCandidate>(lastStreamKey(type, id))
+    const rememberedUsable =
+      !fresh &&
+      !knownToLack(remembered) &&
+      remembered &&
+      rankSafeStreams([remembered], audioLanguage, limits, sourcePreference).length > 0 &&
+      // A remembered stream from a source that is no longer configured
+      // must not be replayed — the token or the server has gone.
+      (remembered.source === 'mediaserver'
+        ? Boolean(mediaServer)
+        : remembered.source === 'lancache'
+          ? isLanCacheConnected()
+          : Boolean(auth))
+    if (remembered && rememberedUsable) {
+      try {
+        const rememberedHash = torrentHash(remembered)
+        // A remembered media-server stream has no TorBox hash to verify.
+        // Its availability check is the play:stream request itself, which
+        // is one cheap LAN round-trip and fails over to a full search
+        // anyway — so re-verifying here would cost a round-trip to
+        // establish something we learn for free a moment later.
+        const stillCached = !rememberedHash
+          ? remembered.source === 'mediaserver'
+          : await (async () => {
+              const verified = await torboxFetch<{
+                data?: { hash?: string }[] | Record<string, unknown>
+              }>(`${TORBOX}/torrents/checkcached?format=object&list_files=true`, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${auth}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ hashes: [rememberedHash] })
+              })
+              return Array.isArray(verified.data)
+                ? verified.data.some((x) => String(x.hash || x).toLowerCase() === rememberedHash)
+                : Object.keys(verified.data || {}).some((h) => h.toLowerCase() === rememberedHash)
+            })()
+        if (stillCached) {
+          // A Balanced local copy that did not end the search still
+          // competes with the remembered stream, as it would in the full
+          // search: a TorBox 1080p that played last time must not beat a
+          // local 720p the ranking prefers just because it was
+          // remembered. Empty on every other path, so nothing changes
+          // there.
+          const streams =
+            deferredLocal.length && remembered.source !== 'mediaserver'
+              ? rankSafeStreams(
+                  [remembered, ...deferredLocal],
+                  audioLanguage,
+                  limits,
+                  sourcePreference,
+                  { preferredGroup }
+                )
+              : [remembered]
+          const result: StreamResolveResult = { streams, best: streams[0] }
+          db.putCache(key, result, 60 * 60 * 1000)
+          return { ...result, shortcut: true }
+        }
+      } catch {
+        // Best-effort — falls through to the full search below exactly
+        // like every other TorBox call in this handler.
+      }
+    }
+
+    try {
+      // No TorBox token: the media server was the only source available,
+      // and it did not have this title. An honest dead end rather than
+      // an error — the renderer distinguishes it from `queued`.
+      if (!auth) {
+        const result: StreamResolveResult = { streams: [], best: null }
+        db.putCache(key, result, 3 * 60 * 1000)
+        return result
+      }
+
+      // Two independent P2P scraper add-ons, queried in parallel and
+      // merged — found live: Comet alone returned nothing for a
+      // brand-new/low-profile anime that Torrentio (which scrapes
+      // NyaaSi, the dedicated anime tracker) had real results for.
+      // Each is best-effort on its own (a failure/timeout from one
+      // shouldn't block whatever the other found) — see
+      // fetchAddonStreams. Merged before the checkcached call below so
+      // both sources get the same authoritative "is this actually
+      // playable right now" check against the user's real TorBox
+      // account, and so rankStreams picks the single best candidate
+      // across both rather than preferring one source outright.
+      //
+      // meteorfortheweebs.midnightignite.me (the domain this originally
+      // pointed to) now 301-redirects here — the "Meteor" add-on it ran
+      // was retired in favor of "Comet", a different add-on with an
+      // unrelated config schema (see cometConfigPath's own doc comment).
+      const discoveredRaw = await fetchDiscoveredRaw(type, id)
+      // Awaited a second time rather than threaded down from the
+      // short-circuit above: awaiting a settled promise is free, and it
+      // keeps the add-on calls from ever queueing behind the media
+      // server on the prefer-quality path, which skips that block.
+      const local = await localLookup
+      if (!discoveredRaw.length) {
+        // The scrapers found nothing, but the server may still have it —
+        // this is the prefer-quality path, or a Balanced one where the
+        // local copy did not end the search above.
+        const localOnly = local
+          ? rankSafeStreams([local], audioLanguage, limits, sourcePreference)
+          : []
+        const result: StreamResolveResult = {
+          streams: localOnly,
+          best: localOnly[0] ?? null
+        }
+        if (localOnly.length) db.putCache(key, result, 60 * 60 * 1000)
+        return result
+      }
+      // Guards against a P2P scraper add-on's own "exact match" flag
+      // being wrong for a franchise with several similarly-prefixed
+      // entries (found live — see titleMatchesRelease's own doc
+      // comment). Only ever narrows the pool, never replaces it with
+      // nothing: a release-name shape this heuristic can't parse
+      // cleanly falls back to the full unfiltered list rather than
+      // turning a real, working result into a dead end.
+      const titleFiltered = titles.length
+        ? discoveredRaw.filter((s) => titleMatchesRelease(streamReleaseText(s), titles))
+        : discoveredRaw
+      const discovered = titleFiltered.length ? titleFiltered : discoveredRaw
+      const hashes = checkcachedShortlist(discovered, audioLanguage, limits, sourcePreference, {
+        preferredGroup
+      })
+      const cached = await torboxFetch<{
+        data?: { hash?: string }[] | Record<string, unknown>
+      }>(`${TORBOX}/torrents/checkcached?format=object&list_files=true`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${auth}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hashes })
+      })
+      const available = new Set(
+        Array.isArray(cached.data)
+          ? cached.data.map((x) => String(x.hash || x).toLowerCase())
+          : Object.keys(cached.data || {}).map((x) => x.toLowerCase())
+      )
+      // One ranking pass over both sources. On the prefer-quality path,
+      // and on a Balanced one where the local copy did not end the search
+      // above, this is where the local copy finally competes. On
+      // prefer-local it is a no-op, because an acceptable local copy
+      // already returned above.
+      const streams = rankSafeStreams(
+        [
+          ...discovered
+            .filter((s) => available.has(torrentHash(s)))
+            .map((s) => ({ ...s, cached: true, compatible: true })),
+          ...(local ? [local] : [])
+        ],
+        audioLanguage,
+        limits,
+        sourcePreference,
+        { preferredGroup }
+      )
+      if (streams.length) {
+        // Nothing playable right now says it has the wanted audio, but an
+        // uncached copy does: ask TorBox to fetch it, so the next play of
+        // this episode has it. This one still plays now — waiting minutes
+        // for a download is worse than subtitles.
+        if (!declaresPreferredLanguage(streams[0], audioLanguage)) {
+          const wanted = rankSafeStreams(
+            discovered.filter(
+              (s) => !available.has(torrentHash(s)) && declaresPreferredLanguage(s, audioLanguage)
+            ),
+            audioLanguage,
+            limits,
+            sourcePreference,
+            { preferredGroup }
+          )[0]
+          if (wanted) void queueOnTorBox(wanted, auth).catch(() => {})
+        }
+        const result: StreamResolveResult = { streams, best: streams[0] }
+        db.putCache(key, result, 60 * 60 * 1000)
+        return result
+      }
+
+      // Real torrents exist for this title, just none TorBox has cached
+      // yet — rather than a dead end, submit the best one (ranked the
+      // same way as a cached match, by exactness/resolution — see
+      // rankStreams, whose scoring already treats `cached: false`
+      // gracefully rather than excluding it) to actually start
+      // downloading it, so this title becomes playable a few minutes
+      // later instead of never. Same magnet-building
+      // (infoHash + sanitizeTrackers) play:stream's own createtorrent
+      // call already uses, just without its `add_only_if_cached: true`
+      // flag — that flag is exactly what makes THIS submission a real
+      // "start caching" request instead of a no-op. Best-effort: any
+      // failure here (TorBox quota, network) just falls through to the
+      // same honest "nothing available yet" result as before this
+      // existed, rather than surfacing a harder error for what's meant
+      // to be a fallback path.
+      const candidate = rankSafeStreams(discovered, audioLanguage, limits, sourcePreference, {
+        preferredGroup
+      })[0]
+      let queued = false
+      if (candidate) {
+        try {
+          await queueOnTorBox(candidate, auth)
+          queued = true
+        } catch {
+          // Best-effort, see comment above.
+        }
+      }
+      const result: StreamResolveResult = { streams: [], best: null, queued }
+      // Cached briefly either way (a much shorter window than a real
+      // cache hit's hour) — a queued request shouldn't get resubmitted
+      // to TorBox on every repeat click while it's still working
+      // through the download, and there's no reason to re-hit the
+      // Meteor addon every click for a title with genuinely nothing
+      // available either.
+      db.putCache(key, result, 3 * 60 * 1000)
+      return result
+    } catch (error) {
+      // A Balanced local copy held back from the short-circuit is still
+      // playable when TorBox or the add-ons fail, and it is what Balanced
+      // would have answered outright before. Not cached: the next resolve
+      // should search again.
+      if (deferredLocal.length) {
+        return { streams: deferredLocal, best: deferredLocal[0], shortcut: true }
+      }
+      const stale = db.getCache<StreamResolveResult>(key, { allowExpired: true })
+      if (stale) return { ...withGroupMemo(stale), shortcut: true }
+      throw error
+    }
+  }
+
+  if (!shortcut.length) return withoutRejected(await search())
+  let found: StreamResolveResult
+  try {
+    found = withoutRejected(await search())
+  } catch {
+    return { streams: shortcut, best: shortcut[0], shortcut: true }
+  }
+  // Behind everything the search found: play:stream opens it last, and
+  // not at all once it is known to lack the audio.
+  const foundKeys = new Set(found.streams.map(sourceKey).filter(Boolean))
+  const streams = [
+    ...found.streams,
+    ...shortcut.filter((stream) => !foundKeys.has(sourceKey(stream)))
+  ]
+  return { ...found, streams, best: streams[0] ?? null }
+}
+
 /** Registers app:bootstrap, torbox:connect/disconnect, stream:resolve and play:stream. */
 export function registerTorBoxIpc(): void {
   handle<undefined, BootstrapResult>(MEDIA_HUB_CHANNELS.bootstrap, async () => {
@@ -593,465 +1052,7 @@ export function registerTorBoxIpc(): void {
 
   handle<StreamResolvePayload, StreamResolveResult>(
     MEDIA_HUB_CHANNELS.streamResolve,
-    async (_e, payload) => {
-      const { type, title, altTitles } = payload
-      const id = streamAddressFor(type, payload.id, payload.cacheKey?.seasonNumber)
-      // Every name the title goes by, for the guards below: what the
-      // renderer sent, plus what the cached record knows (an index-backed
-      // card carries no originalTitle, and a romaji-named release must
-      // still pass the guard). Empty means no title guard at all, exactly
-      // as an absent `title` always has.
-      const titles = knownTitles(type, showKey(type, id), [
-        title,
-        ...(Array.isArray(altTitles) ? altTitles : [])
-      ])
-      const auth = getTorBoxToken()
-      const mediaServer = mediaServerConfig()
-      const preferences = readSettings()
-      const limits = {
-        maxResolution: Number(preferences.maxStreamResolution) || 0,
-        maxSizeGb: Number(preferences.maxStreamSizeGb) || 0
-      }
-      const sourcePreference = resolveSourcePreference(preferences.sourcePreference)
-      // v2 -> v3: the answer now depends on the source preference and on
-      // which server is configured, so both join the key. Without them a
-      // person who switches preference, or points at a different server,
-      // keeps being served the previous answer for an hour.
-      // v4 -> v5: a Balanced answer used to be whatever the media server
-      // had; it can now be a TorBox copy that outclasses it, so a Balanced
-      // answer cached under v4 means something different.
-      const key =
-        `stream:v5:${type}:${id}:${limits.maxResolution}:${limits.maxSizeGb}` +
-        `:${sourcePreference}:${jellyfinFingerprint(mediaServer)}:${lanCacheFingerprint()}`
-      const db = getDatabase()
-      const audioLanguage = preferences.audioLanguage || 'en'
-      // The group that played the previous episode of this show, if any —
-      // see SAME_RELEASE_GROUP_BONUS in core.ts.
-      const preferredGroup = getDatabase().getCache<string>(releaseGroupMemoKey(type, id)) ?? null
-      // Every shortcut below hands back ONE copy, chosen before anyone knew
-      // what was in it. When THAT copy is known to lack the wanted audio, it
-      // must not end the search: only a real search has others to try.
-      // Judged per copy, not per episode — an English copy opened once says
-      // nothing about the Japanese one a shortcut hands back now.
-      const findings = languageFindings(type, id)
-      // A copy the person turned away is treated like one without the audio
-      // everywhere below — it never ends the search — and is then dropped
-      // from the answer altogether (see withoutRejected).
-      const rejected = rejectedCopies(type, id)
-      const isRejected = (stream: StreamCandidate): boolean => rejected.has(sourceKey(stream))
-      const knownToLack = (stream: StreamCandidate | null | undefined): boolean =>
-        Boolean(stream && (findings[sourceKey(stream)]?.audio === false || isRejected(stream)))
-      const withoutRejected = (result: StreamResolveResult): StreamResolveResult => {
-        if (!rejected.size || !result.streams.some(isRejected)) return result
-        const streams = result.streams.filter((stream) => !isRejected(stream))
-        return { ...result, streams, best: streams[0] ?? null }
-      }
-
-      // The group memo is not part of the key, on purpose: it changes
-      // whenever another episode of the show plays from a different group,
-      // and keying on it would throw away a search that is still right. A
-      // cached answer was RANKED without it, though, so a replay or a
-      // previously resolved episode never saw the same-group bonus.
-      // Re-ranking is a sort, not a search — every cached answer served
-      // from here (the hour-fresh one below, and the expired one the catch
-      // at the end falls back to) goes through this instead.
-      const withGroupMemo = (result: StreamResolveResult): StreamResolveResult => {
-        if (!preferredGroup || result.streams.length < 2) return result
-        const reranked = rankSafeStreams(result.streams, audioLanguage, limits, sourcePreference, {
-          preferredGroup
-        })
-        return reranked.length ? { ...result, streams: reranked, best: reranked[0] } : result
-      }
-
-      // The tiers that need no credentials: this disk (tier 1), the
-      // hour-cached answer, the paired cache daemon (tier 2). Their order,
-      // and why each sits where it does, is answerFromCacheTiers' own —
-      // held in streamTierRules so tests can pin it.
-      const answer = await answerFromCacheTiers(
-        {
-          torbox: Boolean(auth),
-          mediaServer: Boolean(mediaServer),
-          lanCache: isLanCacheConnected()
-        },
-        limits.maxResolution,
-        {
-          // Each tier misses on a rejected copy rather than answering with
-          // it, so the tiers after it still get their turn.
-          local: async () => {
-            const cached = await findLocalCacheCandidate(cacheMetaFor(payload, title))
-            if (!cached) return null
-            const asStream = { cacheToken: cached.token, cacheSourceRef: cached.sourceRef }
-            return isRejected(asStream as StreamCandidate) ? null : cached
-          },
-          // Fast path 1: an identical resolve (same title/episode, same
-          // quality/size limits) already ran within the last hour. The answer
-          // was already being cached below — it just was never actually READ
-          // here, only ever pulled as a last-resort fallback when the fresh
-          // search below threw. That's the actual reason replaying or resuming
-          // something just watched re-ran the full two-addon search plus a
-          // TorBox checkcached call every single time, instead of reusing an
-          // answer that hadn't changed.
-          recent: () => {
-            const recent = db.getCache<StreamResolveResult>(key)
-            if (!recent) return null
-            const usable = withoutRejected(recent)
-            return usable.best ? withGroupMemo(usable) : null
-          },
-          lan: async () => {
-            const meta = cacheMetaFor(payload, title)
-            // Must match the key the feeder queued (wantedList.ts
-            // lanCacheContentKey), so anime drops its season here too —
-            // and is filed under the season's own Kitsu id, the one `id`
-            // now names, or a later season shares the first one's keys.
-            const lanKey = meta
-              ? lanCacheContentKey({
-                  catalogId: type === 'anime' ? showKey(type, id) : (meta.catalogId ?? ''),
-                  kind: type,
-                  seasonNumber: meta.seasonNumber,
-                  episodeNumber: meta.episodeNumber
-                })
-              : ''
-            const candidate = await findLanCacheCandidate(lanKey)
-            return candidate && !isRejected(candidate) ? candidate : null
-          },
-          rankLan: (candidate) =>
-            rankSafeStreams([candidate], audioLanguage, limits, sourcePreference)
-        }
-      )
-      // A fresh search still keeps what the shortcuts found. With no source
-      // to search, or a search that finds nothing or fails, that copy is
-      // still the answer — an episode on this disk must replay offline.
-      const fresh = payload.fresh === true || knownToLack(answer?.result.best)
-      if (answer && (!fresh || (!auth && !mediaServer))) {
-        if (answer.remember) db.putCache(key, answer.result, 60 * 60 * 1000)
-        return withoutRejected({ ...answer.result, shortcut: true })
-      }
-      const shortcut = (answer?.result.streams ?? []).filter((stream) => !isRejected(stream))
-
-      const search = async (): Promise<StreamResolveResult> => {
-        // Both credential-free tiers have missed, so from here on a source
-        // is needed. Either alone is a complete configuration; only having
-        // neither is an error, and it names both so the message is
-        // actionable for whichever one the person meant to set up.
-        if (!auth && !mediaServer) throw new Error(NO_PLAYBACK_SOURCE_MESSAGE)
-
-        // Asked BEFORE the remembered-stream path below, not after.
-        //
-        // `laststream` records where a title played FROM last time, with a
-        // 14-day life and no knowledge of the source. Consulting it first
-        // meant that for any title played via TorBox in the last fortnight,
-        // a newly connected media server was never asked at all — the whole
-        // feature silently did nothing until those entries aged out.
-        // Confirmed live: 29 live movie/series entries, every one TorBox,
-        // and not a single stream:v3 row ever written.
-        //
-        // The server is one LAN request and usually answers in milliseconds,
-        // so giving it first refusal costs nothing when it does not have the
-        // title, and the remembered TorBox stream is still right there
-        // underneath when it does not.
-        const localLookup = findMediaServerCandidate(id, titles)
-
-        // A local copy that already satisfies the person's quality ceiling
-        // can end the search here — no checkcached round-trip, no add-on
-        // calls, and no remembered-stream lookup. This is the slow-connection
-        // payoff: resolution drops from seconds to a single LAN request.
-        //
-        // Whether it does is mediaServerCopyEndsSearch's call: always on
-        // prefer-local, never on prefer-quality, and on Balanced only when no
-        // remote copy the limits allow could outrank it. Balanced used to end
-        // here on any usable local copy, which made it Media server under
-        // another name. With no TorBox token there is nothing else to ask, so
-        // a usable copy ends the search whatever that rule says.
-        //
-        // prefer-quality with TorBox connected skips the block entirely, so
-        // the add-on calls below never queue behind the media server there.
-        //
-        // A Balanced copy that does not end the search is kept: it competes
-        // with what TorBox has further down, and it is still the answer if
-        // that search fails.
-        let deferredLocal: StreamCandidate[] = []
-        // Without a TorBox token the media server is the only source there is,
-        // so it is asked on Best quality too. It used to be skipped there, and
-        // a title the server held came back as "no sources".
-        if (sourcePreference !== 'prefer-quality' || !auth) {
-          const local = await localLookup
-          const acceptable =
-            local && rankSafeStreams([local], audioLanguage, limits, sourcePreference)
-          if (acceptable?.length) {
-            if (
-              !auth ||
-              // A fresh search is for finding OTHER copies; the server's one
-              // competes with them below instead of ending the search.
-              (!fresh &&
-                !knownToLack(acceptable[0]) &&
-                mediaServerCopyEndsSearch(
-                  sourcePreference,
-                  streamResolution(acceptable[0]),
-                  limits.maxResolution
-                ))
-            ) {
-              const result: StreamResolveResult = { streams: acceptable, best: acceptable[0] }
-              db.putCache(key, result, 60 * 60 * 1000)
-              return { ...result, shortcut: true }
-            }
-            deferredLocal = acceptable
-          }
-        }
-
-        // Fast path 2: the stream that actually played last time for this
-        // exact title/episode — regardless of how long ago, up to
-        // LAST_STREAM_TTL_MS — re-verified with a single-hash checkcached
-        // (cheap: one TorBox call, no P2P add-ons at all) rather than trusted
-        // blindly, since TorBox's cache or the person's own quality/size
-        // limits can both have moved on since. This is the "remember where
-        // it played from last and try that first" path.
-        const remembered = db.getCache<StreamCandidate>(lastStreamKey(type, id))
-        const rememberedUsable =
-          !fresh &&
-          !knownToLack(remembered) &&
-          remembered &&
-          rankSafeStreams([remembered], audioLanguage, limits, sourcePreference).length > 0 &&
-          // A remembered stream from a source that is no longer configured
-          // must not be replayed — the token or the server has gone.
-          (remembered.source === 'mediaserver'
-            ? Boolean(mediaServer)
-            : remembered.source === 'lancache'
-              ? isLanCacheConnected()
-              : Boolean(auth))
-        if (remembered && rememberedUsable) {
-          try {
-            const rememberedHash = torrentHash(remembered)
-            // A remembered media-server stream has no TorBox hash to verify.
-            // Its availability check is the play:stream request itself, which
-            // is one cheap LAN round-trip and fails over to a full search
-            // anyway — so re-verifying here would cost a round-trip to
-            // establish something we learn for free a moment later.
-            const stillCached = !rememberedHash
-              ? remembered.source === 'mediaserver'
-              : await (async () => {
-                  const verified = await torboxFetch<{
-                    data?: { hash?: string }[] | Record<string, unknown>
-                  }>(`${TORBOX}/torrents/checkcached?format=object&list_files=true`, {
-                    method: 'POST',
-                    headers: {
-                      Authorization: `Bearer ${auth}`,
-                      'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({ hashes: [rememberedHash] })
-                  })
-                  return Array.isArray(verified.data)
-                    ? verified.data.some(
-                        (x) => String(x.hash || x).toLowerCase() === rememberedHash
-                      )
-                    : Object.keys(verified.data || {}).some(
-                        (h) => h.toLowerCase() === rememberedHash
-                      )
-                })()
-            if (stillCached) {
-              // A Balanced local copy that did not end the search still
-              // competes with the remembered stream, as it would in the full
-              // search: a TorBox 1080p that played last time must not beat a
-              // local 720p the ranking prefers just because it was
-              // remembered. Empty on every other path, so nothing changes
-              // there.
-              const streams =
-                deferredLocal.length && remembered.source !== 'mediaserver'
-                  ? rankSafeStreams(
-                      [remembered, ...deferredLocal],
-                      audioLanguage,
-                      limits,
-                      sourcePreference,
-                      { preferredGroup }
-                    )
-                  : [remembered]
-              const result: StreamResolveResult = { streams, best: streams[0] }
-              db.putCache(key, result, 60 * 60 * 1000)
-              return { ...result, shortcut: true }
-            }
-          } catch {
-            // Best-effort — falls through to the full search below exactly
-            // like every other TorBox call in this handler.
-          }
-        }
-
-        try {
-          // No TorBox token: the media server was the only source available,
-          // and it did not have this title. An honest dead end rather than
-          // an error — the renderer distinguishes it from `queued`.
-          if (!auth) {
-            const result: StreamResolveResult = { streams: [], best: null }
-            db.putCache(key, result, 3 * 60 * 1000)
-            return result
-          }
-
-          // Two independent P2P scraper add-ons, queried in parallel and
-          // merged — found live: Comet alone returned nothing for a
-          // brand-new/low-profile anime that Torrentio (which scrapes
-          // NyaaSi, the dedicated anime tracker) had real results for.
-          // Each is best-effort on its own (a failure/timeout from one
-          // shouldn't block whatever the other found) — see
-          // fetchAddonStreams. Merged before the checkcached call below so
-          // both sources get the same authoritative "is this actually
-          // playable right now" check against the user's real TorBox
-          // account, and so rankStreams picks the single best candidate
-          // across both rather than preferring one source outright.
-          //
-          // meteorfortheweebs.midnightignite.me (the domain this originally
-          // pointed to) now 301-redirects here — the "Meteor" add-on it ran
-          // was retired in favor of "Comet", a different add-on with an
-          // unrelated config schema (see cometConfigPath's own doc comment).
-          const discoveredRaw = await fetchDiscoveredRaw(type, id)
-          // Awaited a second time rather than threaded down from the
-          // short-circuit above: awaiting a settled promise is free, and it
-          // keeps the add-on calls from ever queueing behind the media
-          // server on the prefer-quality path, which skips that block.
-          const local = await localLookup
-          if (!discoveredRaw.length) {
-            // The scrapers found nothing, but the server may still have it —
-            // this is the prefer-quality path, or a Balanced one where the
-            // local copy did not end the search above.
-            const localOnly = local
-              ? rankSafeStreams([local], audioLanguage, limits, sourcePreference)
-              : []
-            const result: StreamResolveResult = {
-              streams: localOnly,
-              best: localOnly[0] ?? null
-            }
-            if (localOnly.length) db.putCache(key, result, 60 * 60 * 1000)
-            return result
-          }
-          // Guards against a P2P scraper add-on's own "exact match" flag
-          // being wrong for a franchise with several similarly-prefixed
-          // entries (found live — see titleMatchesRelease's own doc
-          // comment). Only ever narrows the pool, never replaces it with
-          // nothing: a release-name shape this heuristic can't parse
-          // cleanly falls back to the full unfiltered list rather than
-          // turning a real, working result into a dead end.
-          const titleFiltered = titles.length
-            ? discoveredRaw.filter((s) => titleMatchesRelease(streamReleaseText(s), titles))
-            : discoveredRaw
-          const discovered = titleFiltered.length ? titleFiltered : discoveredRaw
-          const hashes = checkcachedShortlist(discovered, audioLanguage, limits, sourcePreference, {
-            preferredGroup
-          })
-          const cached = await torboxFetch<{
-            data?: { hash?: string }[] | Record<string, unknown>
-          }>(`${TORBOX}/torrents/checkcached?format=object&list_files=true`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${auth}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ hashes })
-          })
-          const available = new Set(
-            Array.isArray(cached.data)
-              ? cached.data.map((x) => String(x.hash || x).toLowerCase())
-              : Object.keys(cached.data || {}).map((x) => x.toLowerCase())
-          )
-          // One ranking pass over both sources. On the prefer-quality path,
-          // and on a Balanced one where the local copy did not end the search
-          // above, this is where the local copy finally competes. On
-          // prefer-local it is a no-op, because an acceptable local copy
-          // already returned above.
-          const streams = rankSafeStreams(
-            [
-              ...discovered
-                .filter((s) => available.has(torrentHash(s)))
-                .map((s) => ({ ...s, cached: true, compatible: true })),
-              ...(local ? [local] : [])
-            ],
-            audioLanguage,
-            limits,
-            sourcePreference,
-            { preferredGroup }
-          )
-          if (streams.length) {
-            // Nothing playable right now says it has the wanted audio, but an
-            // uncached copy does: ask TorBox to fetch it, so the next play of
-            // this episode has it. This one still plays now — waiting minutes
-            // for a download is worse than subtitles.
-            if (!declaresPreferredLanguage(streams[0], audioLanguage)) {
-              const wanted = rankSafeStreams(
-                discovered.filter(
-                  (s) =>
-                    !available.has(torrentHash(s)) && declaresPreferredLanguage(s, audioLanguage)
-                ),
-                audioLanguage,
-                limits,
-                sourcePreference,
-                { preferredGroup }
-              )[0]
-              if (wanted) void queueOnTorBox(wanted, auth).catch(() => {})
-            }
-            const result: StreamResolveResult = { streams, best: streams[0] }
-            db.putCache(key, result, 60 * 60 * 1000)
-            return result
-          }
-
-          // Real torrents exist for this title, just none TorBox has cached
-          // yet — rather than a dead end, submit the best one (ranked the
-          // same way as a cached match, by exactness/resolution — see
-          // rankStreams, whose scoring already treats `cached: false`
-          // gracefully rather than excluding it) to actually start
-          // downloading it, so this title becomes playable a few minutes
-          // later instead of never. Same magnet-building
-          // (infoHash + sanitizeTrackers) play:stream's own createtorrent
-          // call already uses, just without its `add_only_if_cached: true`
-          // flag — that flag is exactly what makes THIS submission a real
-          // "start caching" request instead of a no-op. Best-effort: any
-          // failure here (TorBox quota, network) just falls through to the
-          // same honest "nothing available yet" result as before this
-          // existed, rather than surfacing a harder error for what's meant
-          // to be a fallback path.
-          const candidate = rankSafeStreams(discovered, audioLanguage, limits, sourcePreference, {
-            preferredGroup
-          })[0]
-          let queued = false
-          if (candidate) {
-            try {
-              await queueOnTorBox(candidate, auth)
-              queued = true
-            } catch {
-              // Best-effort, see comment above.
-            }
-          }
-          const result: StreamResolveResult = { streams: [], best: null, queued }
-          // Cached briefly either way (a much shorter window than a real
-          // cache hit's hour) — a queued request shouldn't get resubmitted
-          // to TorBox on every repeat click while it's still working
-          // through the download, and there's no reason to re-hit the
-          // Meteor addon every click for a title with genuinely nothing
-          // available either.
-          db.putCache(key, result, 3 * 60 * 1000)
-          return result
-        } catch (error) {
-          // A Balanced local copy held back from the short-circuit is still
-          // playable when TorBox or the add-ons fail, and it is what Balanced
-          // would have answered outright before. Not cached: the next resolve
-          // should search again.
-          if (deferredLocal.length) {
-            return { streams: deferredLocal, best: deferredLocal[0], shortcut: true }
-          }
-          const stale = db.getCache<StreamResolveResult>(key, { allowExpired: true })
-          if (stale) return { ...withGroupMemo(stale), shortcut: true }
-          throw error
-        }
-      }
-
-      if (!shortcut.length) return withoutRejected(await search())
-      let found: StreamResolveResult
-      try {
-        found = withoutRejected(await search())
-      } catch {
-        return { streams: shortcut, best: shortcut[0], shortcut: true }
-      }
-      // Behind everything the search found: play:stream opens it last, and
-      // not at all once it is known to lack the audio.
-      const foundKeys = new Set(found.streams.map(sourceKey).filter(Boolean))
-      const streams = [
-        ...found.streams,
-        ...shortcut.filter((stream) => !foundKeys.has(sourceKey(stream)))
-      ]
-      return { ...found, streams, best: streams[0] ?? null }
-    }
+    (_e, payload) => resolveStreams(payload)
   )
 
   handle<PlayStreamPayload, PlaybackResult>(MEDIA_HUB_CHANNELS.playStream, (_e, payload) =>
@@ -1303,6 +1304,175 @@ async function huntForLanguage(payload: PlayStreamPayload): Promise<PlaybackResu
 }
 
 /**
+ * TorBox links the next-episode prefetch minted ahead of a press of Next,
+ * keyed by torrent and episode. Short-lived on purpose: a requestdl link is
+ * good for hours, but the bytes warmed from it are what make it worth
+ * keeping, and those are only reused while the session is fresh.
+ */
+const WARM_LINK_TTL_MS = 20 * 60 * 1000
+const warmLinks = new Map<string, { url: string; at: number }>()
+
+function warmLinkKey(hash: string, mediaId: string | undefined): string {
+  return `${hash.toLowerCase()}|${mediaId ?? ''}`
+}
+
+/** Keeps a link minted ahead of time for the play that is likely to follow.
+ *  One at a time: only the next episode is ever warmed. */
+export function keepWarmLink(hash: string, mediaId: string | undefined, url: string): void {
+  warmLinks.clear()
+  warmLinks.set(warmLinkKey(hash, mediaId), { url, at: Date.now() })
+}
+
+/** The warm link for this file, once — or '' when there is none, or it has
+ *  aged out. */
+function takeWarmLink(hash: string, mediaId: string | undefined): string {
+  const key = warmLinkKey(hash, mediaId)
+  const found = warmLinks.get(key)
+  warmLinks.delete(key)
+  if (!found || Date.now() - found.at > WARM_LINK_TTL_MS) return ''
+  return found.url
+}
+
+/**
+ * The stream-cache manifest for one copy of a title, exactly as play:stream
+ * writes it. Shared with the next-episode prefetch: a session warmed ahead of
+ * time is only adopted by the play that follows when the two agree on the
+ * content key (catalog id, season, episode) — see findReusableSession.
+ */
+export function playbackCacheMeta({
+  stream,
+  type,
+  catalogId,
+  title,
+  posterUrl,
+  season,
+  episode,
+  episodeTitle
+}: Pick<
+  PlayStreamPayload,
+  'stream' | 'type' | 'catalogId' | 'title' | 'posterUrl' | 'season' | 'episode' | 'episodeTitle'
+>): CacheSessionMeta | undefined {
+  if (!title) return undefined
+  // Recorded on the session so tier 1 can tell later WHICH encode these
+  // bytes are. Without it a partial session cannot be safely resumed —
+  // resuming against a different release of the same title splices two
+  // files together and plays corrupt video.
+  const sourceRef: CacheSourceRef = {
+    source: stream?.source ?? 'torbox',
+    infoHash: stream?.infoHash,
+    itemId: stream?.itemId,
+    mediaSourceId: stream?.mediaSourceId,
+    // The two things a resume needs that the hash alone does not carry:
+    // WHICH file of a multi-file torrent these bytes are (the add-on's
+    // index, preferred over filename guessing — see mintTorBoxLink),
+    // and the trackers to re-add the torrent with if TorBox has since
+    // let it go. Without them a resumed season pack could pick a
+    // different episode's file, or fail to find any.
+    fileIdx: stream?.fileIdx,
+    sources: stream?.sources
+  }
+  return {
+    title,
+    posterUrl,
+    catalogId,
+    mediaKind: type as 'movie' | 'series' | 'anime' | undefined,
+    seasonNumber: season,
+    episodeNumber: episode,
+    episodeTitle,
+    sourceRef,
+    // streamResolution, not stream.resolution: the scrapers
+    // mostly leave that field unset and put the real quality in
+    // the release text, so reading the raw field stores
+    // undefined for nearly every TorBox copy.
+    resolution: stream ? streamResolution(stream) || undefined : undefined,
+    release: stream ? releaseFacts(stream) : undefined
+  }
+}
+
+/**
+ * Mints a playable TorBox link for one file of a torrent: finds the torrent
+ * in the person's library (adding it when TorBox already has it cached),
+ * picks the episode's file (selectTorrentFile) and asks requestdl for its URL.
+ *
+ * `force` re-reads the library instead of trusting the cached listing: a
+ * cached library entry describes a torrent that existed a moment ago, and
+ * the one thing that invalidates it — the person deleting it from their
+ * TorBox account — only shows up as a failure at requestdl. Only that second
+ * attempt pays the full-library fetch.
+ */
+export async function mintTorBoxLink(
+  stream: StreamCandidate,
+  mediaId: string | undefined,
+  force: boolean
+): Promise<string> {
+  const auth = getTorBoxToken()
+  if (!auth) throw new Error('TorBox is not connected.')
+  const hash = String(stream?.infoHash || '').toLowerCase()
+  if (!/^[a-f0-9]{40}$/.test(hash)) {
+    throw new Error('The selected source has no valid torrent hash.')
+  }
+  let item = await torboxItemForHash(hash, force)
+  if (!item) {
+    const magnet = new URL('magnet:')
+    magnet.searchParams.set('xt', `urn:btih:${hash}`)
+    for (const tracker of sanitizeTrackers(stream.sources)) {
+      magnet.searchParams.append('tr', tracker)
+    }
+    const form = new FormData()
+    form.append('magnet', magnet.toString())
+    form.append('add_only_if_cached', 'true')
+    const created = await torboxFetch<{ data?: { torrent_id?: unknown } }>(
+      `${TORBOX}/torrents/createtorrent`,
+      { method: 'POST', headers: { Authorization: `Bearer ${auth}` }, body: form }
+    )
+    const torrentId = created.data?.torrent_id
+    const fetched = await torbox<RawApiPayload>('/torrents/mylist', {
+      id: torrentId,
+      bypass_cache: true
+    })
+    item = Array.isArray(fetched.data) ? fetched.data[0] : fetched.data
+  }
+  if (!item) throw new Error('TorBox could not prepare the cached torrent.')
+  const parts = String(mediaId || '').split(':')
+  const episode = Number(parts.at(-1))
+  const season = Number(parts.at(-2))
+  const episodic = parts.length >= 3 && Number.isFinite(season) && Number.isFinite(episode)
+  const files = (item.files || []) as TorBoxFile[]
+  // The add-on's file name first, then the episode's own name, and the
+  // add-on's fileIdx only where it does not name another episode: that
+  // index counts the torrent's files, and TorBox lists them in its own
+  // order (Solo Leveling S02E05 opened a season-one episode from a
+  // two-season batch). See selectTorrentFile.
+  const file = selectTorrentFile(
+    files,
+    { fileIdx: stream?.fileIdx, fileName: addonFileName(stream) },
+    episodic ? season : undefined,
+    episodic ? episode : undefined
+  )
+  if (!file) throw new Error('No matching video file was found in the TorBox torrent.')
+  const result = await torboxFetch<{
+    data?: string | { url?: string; download_url?: string }
+  }>(
+    `${TORBOX}/torrents/requestdl?token=${encodeURIComponent(auth)}&torrent_id=${encodeURIComponent(item.id)}&file_id=${encodeURIComponent(String(file.id))}&redirect=false`
+  )
+  const url =
+    typeof result.data === 'string' ? result.data : result.data?.url || result.data?.download_url
+  if (!url) throw new Error('TorBox did not return a playable URL.')
+  // TorBox occasionally hands back a link for a torrent that's
+  // reported cached but isn't actually servable yet (found live: a
+  // freshly-completed download returning a non-HTTPS/malformed URL
+  // on the first requestdl right after checkcached said it was
+  // ready) — preparePlayback's own streamCache.start() would reject
+  // this exact same URL downstream anyway, just several stages later
+  // and with a confusing raw error. Failing here instead means it's
+  // caught by the retry-once wrapper below, in the same click.
+  if (!isAllowedRemoteMediaUrl(url)) {
+    throw new Error('TorBox returned a link that was not ready yet.')
+  }
+  return url
+}
+
+/**
  * Opens one copy: mints its link (or finds its file), opens it in the
  * player, and remembers it as the copy that played. play:stream's whole job
  * before it learned to look past a copy in the wrong language — see
@@ -1328,24 +1498,16 @@ async function playCandidate(
   // opens it the same way and the same stream gets remembered. Shared
   // as a closure rather than duplicated so the two branches can never
   // drift on cache metadata or the last-stream memo.
-  // Recorded on the session so tier 1 can tell later WHICH encode these
-  // bytes are. Without it a partial session cannot be safely resumed —
-  // resuming against a different release of the same title splices two
-  // files together and plays corrupt video.
-  const sourceRef: CacheSourceRef = {
-    source: stream?.source ?? 'torbox',
-    infoHash: stream?.infoHash,
-    itemId: stream?.itemId,
-    mediaSourceId: stream?.mediaSourceId,
-    // The two things a resume needs that the hash alone does not carry:
-    // WHICH file of a multi-file torrent these bytes are (the add-on's
-    // index, preferred over filename guessing — see resolveDownloadUrl),
-    // and the trackers to re-add the torrent with if TorBox has since
-    // let it go. Without them a resumed season pack could pick a
-    // different episode's file, or fail to find any.
-    fileIdx: stream?.fileIdx,
-    sources: stream?.sources
-  }
+  const cacheMeta = playbackCacheMeta({
+    stream,
+    type,
+    catalogId,
+    title,
+    posterUrl,
+    season,
+    episode,
+    episodeTitle
+  })
 
   const finish = async (url: string): Promise<PlaybackResult> => {
     // Checked here, after the link is in hand and before anything opens: a
@@ -1354,24 +1516,7 @@ async function playCandidate(
     assertCurrent(live)
     const result = await preparePlayback(
       url,
-      title
-        ? {
-            title,
-            posterUrl,
-            catalogId,
-            mediaKind: type as 'movie' | 'series' | 'anime' | undefined,
-            seasonNumber: season,
-            episodeNumber: episode,
-            episodeTitle,
-            sourceRef,
-            // streamResolution, not stream.resolution: the scrapers
-            // mostly leave that field unset and put the real quality in
-            // the release text, so reading the raw field stores
-            // undefined for nearly every TorBox copy.
-            resolution: stream ? streamResolution(stream) || undefined : undefined,
-            release: stream ? releaseFacts(stream) : undefined
-          }
-        : undefined,
+      cacheMeta,
       undefined,
       live,
       // Every copy opens behind the loading screen; play:stream reveals the
@@ -1448,87 +1593,33 @@ async function playCandidate(
     return finish(mediaUrl)
   }
 
-  const auth = getTorBoxToken()
-  if (!auth) throw new Error('TorBox is not connected.')
+  if (!getTorBoxToken()) throw new Error('TorBox is not connected.')
   const hash = String(stream?.infoHash || '').toLowerCase()
   if (!/^[a-f0-9]{40}$/.test(hash)) {
     throw new Error('The selected source has no valid torrent hash.')
   }
-  // Wrapped so the whole lookup can be repeated once against a fresh
-  // listing: a cached library entry describes a torrent that existed a
-  // moment ago, and the one thing that invalidates it — the person
-  // deleting it from their TorBox account — only shows up as a failure
-  // at requestdl. Only that second attempt pays the full-library fetch.
-  const resolveDownloadUrl = async (force: boolean): Promise<string> => {
-    let item = await torboxItemForHash(hash, force)
-    if (!item) {
-      const magnet = new URL('magnet:')
-      magnet.searchParams.set('xt', `urn:btih:${hash}`)
-      for (const tracker of sanitizeTrackers(stream.sources)) {
-        magnet.searchParams.append('tr', tracker)
-      }
-      const form = new FormData()
-      form.append('magnet', magnet.toString())
-      form.append('add_only_if_cached', 'true')
-      const created = await torboxFetch<{ data?: { torrent_id?: unknown } }>(
-        `${TORBOX}/torrents/createtorrent`,
-        { method: 'POST', headers: { Authorization: `Bearer ${auth}` }, body: form }
-      )
-      const torrentId = created.data?.torrent_id
-      const fetched = await torbox<RawApiPayload>('/torrents/mylist', {
-        id: torrentId,
-        bypass_cache: true
-      })
-      item = Array.isArray(fetched.data) ? fetched.data[0] : fetched.data
+  // A link the next-episode prefetch minted minutes ago, for this exact file.
+  // Taken (not peeked), so it is tried once: if it has gone stale the open
+  // fails, and the ordinary mint below gets its turn in the same click.
+  const warmLink = takeWarmLink(hash, mediaId)
+  if (warmLink) {
+    try {
+      reportPreparation('link', 'Using the link fetched ahead of time')
+      return await finish(warmLink)
+    } catch (error) {
+      if (isSuperseded(error) || !live()) throw error
+      logError('torbox:play:warm-link', error)
     }
-    if (!item) throw new Error('TorBox could not prepare the cached torrent.')
-    const parts = String(mediaId || '').split(':')
-    const episode = Number(parts.at(-1))
-    const season = Number(parts.at(-2))
-    const episodic = parts.length >= 3 && Number.isFinite(season) && Number.isFinite(episode)
-    const files = (item.files || []) as TorBoxFile[]
-    // The add-on's file name first, then the episode's own name, and the
-    // add-on's fileIdx only where it does not name another episode: that
-    // index counts the torrent's files, and TorBox lists them in its own
-    // order (Solo Leveling S02E05 opened a season-one episode from a
-    // two-season batch). See selectTorrentFile.
-    const file = selectTorrentFile(
-      files,
-      { fileIdx: stream?.fileIdx, fileName: addonFileName(stream) },
-      episodic ? season : undefined,
-      episodic ? episode : undefined
-    )
-    if (!file) throw new Error('No matching video file was found in the TorBox torrent.')
-    const result = await torboxFetch<{
-      data?: string | { url?: string; download_url?: string }
-    }>(
-      `${TORBOX}/torrents/requestdl?token=${encodeURIComponent(auth)}&torrent_id=${encodeURIComponent(item.id)}&file_id=${encodeURIComponent(String(file.id))}&redirect=false`
-    )
-    const url =
-      typeof result.data === 'string' ? result.data : result.data?.url || result.data?.download_url
-    if (!url) throw new Error('TorBox did not return a playable URL.')
-    // TorBox occasionally hands back a link for a torrent that's
-    // reported cached but isn't actually servable yet (found live: a
-    // freshly-completed download returning a non-HTTPS/malformed URL
-    // on the first requestdl right after checkcached said it was
-    // ready) — preparePlayback's own streamCache.start() would reject
-    // this exact same URL downstream anyway, just several stages later
-    // and with a confusing raw error. Failing here instead means it's
-    // caught by the retry-once wrapper below, in the same click.
-    if (!isAllowedRemoteMediaUrl(url)) {
-      throw new Error('TorBox returned a link that was not ready yet.')
-    }
-    return url
   }
 
   let url: string
   try {
     reportPreparation('link', 'Asking TorBox for a playable link')
-    url = await resolveDownloadUrl(false)
+    url = await mintTorBoxLink(stream, mediaId, false)
   } catch (error) {
     logError('torbox:play:retry', error)
     reportPreparation('link', "That link wasn't ready — asking TorBox again")
-    url = await resolveDownloadUrl(true)
+    url = await mintTorBoxLink(stream, mediaId, true)
   }
   return finish(url)
 }

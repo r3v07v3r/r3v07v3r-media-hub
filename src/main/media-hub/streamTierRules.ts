@@ -9,6 +9,7 @@ import type { StreamCandidate, StreamResolveResult } from '../../shared/media-hu
 import type { LocalCacheCandidate } from './streamCache'
 import { BALANCED_OUTCLASS_RATIO, resumeCandidateFor, type SourcePreference } from './core'
 import { RESOLUTION_STEPS } from '../../shared/media-hub/streamQuality'
+import { sourceKey } from './languageFallback'
 
 /** What stream:resolve says when a title is held nowhere near and there is
  *  no source to fetch it from. Thrown only after both cache tiers have
@@ -178,6 +179,23 @@ export async function answerFromCacheTiers(
 
     const resume = resumeCandidateFor(cached, sources.torbox, sources.mediaServer)
     if (resume) {
+      // The hour-cached answer, when it holds this same release, is the
+      // better way to say it: the resume candidate is rebuilt from the
+      // session's thin manifest (no release name, no languages, no other
+      // copies to fall back to), where the search's own candidate is whole
+      // and its alternates come with it. This is the next-episode prefetch's
+      // usual case — it resolved the episode and then warmed that copy's
+      // first chunks — but any partial session within the hour gains too.
+      // Still not remembered, for the same reason as the plain resume below.
+      const recent = sources.torbox || sources.mediaServer ? lookups.recent() : null
+      const resumeKey = sourceKey(resume)
+      const same = resumeKey
+        ? recent?.streams.find((stream) => sourceKey(stream) === resumeKey)
+        : undefined
+      if (recent && same) {
+        const streams = [same, ...recent.streams.filter((stream) => stream !== same)]
+        return { result: { ...recent, streams, best: same }, remember: false }
+      }
       // Deliberately NOT remembered: this is a resume of a download still
       // in flight, and once it finishes the complete branch above should
       // take over on the next play rather than a stale hour-old row
