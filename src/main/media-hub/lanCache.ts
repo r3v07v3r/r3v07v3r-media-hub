@@ -200,9 +200,35 @@ export const lanCacheAwareFetch: typeof fetch = (input, init) => {
   const target = input instanceof Request ? input.url : String(input)
   const connection = getLanCacheConnection()
   if (connection && sameLanCacheHost(target, connection.url)) {
-    return pinnedFetch(target, init, connection.fingerprint ?? '')
+    return pinnedFetch(
+      withCurrentStreamToken(target, connection.token),
+      init,
+      connection.fingerprint ?? ''
+    )
   }
   return globalThis.fetch(input, init)
+}
+
+/**
+ * A /stream URL carries the token it was made with, and a playback keeps
+ * its URL for as long as it runs. Renewing the token mid-playback makes the
+ * old one stop working at once, so every later range request (a seek, a
+ * reconnect) would be refused. The daemon is only ever reached through
+ * lanCacheAwareFetch, so the URL's token is swapped here for the current
+ * one on every request, and a renewal never breaks a stream in progress.
+ * Anything that is not a /stream URL with a token is passed on unchanged.
+ */
+export function withCurrentStreamToken(target: string, token: string): string {
+  if (!token) return target
+  try {
+    const url = new URL(target)
+    if (!url.pathname.startsWith('/stream/') || !url.searchParams.has('token')) return target
+    if (url.searchParams.get('token') === token) return target
+    url.searchParams.set('token', token)
+    return url.toString()
+  } catch {
+    return target
+  }
 }
 
 /**

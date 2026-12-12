@@ -41,6 +41,7 @@ import {
   formatVerificationCode,
   joinVerificationCode,
   newNonce,
+  serverNonceMatchesCommitment,
   shortFingerprint
 } from '../src/shared/lancache/pairingProof'
 
@@ -135,19 +136,31 @@ async function main(): Promise<void> {
   // this device, so the wait below is the flow working, not a hang.
   if (!token) {
     const clientNonce = newNonce()
+    const commit = (await (
+      await fetch(`${baseUrl}/api/pair/commit`, { method: 'POST' })
+    ).json()) as { commitId?: string; commitment?: string }
     const paired = await fetch(`${baseUrl}/api/pair`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ deviceName: 'verify-lancache harness', clientNonce })
+      body: JSON.stringify({
+        deviceName: 'verify-lancache harness',
+        clientNonce,
+        commitId: commit.commitId
+      })
     })
     if (paired.status !== 200) {
       fail(`pairing refused (${paired.status}) — throttled, or too many devices waiting`)
       process.exitCode = 1
       return
     }
-    const result = (await paired.json()) as { token: string; status: string }
+    const result = (await paired.json()) as { token: string; status: string; serverNonce?: string }
     token = result.token
-    const code = joinVerificationCode(fingerprint, token, clientNonce)
+    const serverNonce = String(result.serverNonce ?? '')
+    if (!serverNonceMatchesCommitment(serverNonce, String(commit.commitment ?? ''))) {
+      fail('the server nonce revealed is not the one committed to')
+      process.exitCode = 1
+    }
+    const code = joinVerificationCode(fingerprint, clientNonce, serverNonce)
     if (code) console.log(`  note  verification code ${formatVerificationCode(code)}`)
     if (result.status === 'approved') {
       // Either the server is unclaimed, or its administrator has turned

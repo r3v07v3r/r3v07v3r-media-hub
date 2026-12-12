@@ -167,10 +167,11 @@ export interface Pairing {
    *  when the request is throttled or too many devices are already waiting.
    *  The token is real and authorises NOTHING until an admin approves it.
    *  `source` is the caller's address (per-source limits); `clientNonce` is
-   *  the app's join nonce, from which the verification code is computed. */
+   *  the app's join nonce and `serverNonce` the one the daemon committed to
+   *  first, from which the verification code is computed. */
   requestPairing(
     deviceName: string,
-    options?: { source?: string; clientNonce?: string }
+    options?: { source?: string; clientNonce?: string; serverNonce?: string }
   ): Promise<string | null>
   /** Admin actions, addressed by device id rather than by token — the admin
    *  never sees another device's credential. */
@@ -361,8 +362,8 @@ export function createPairing(dataDir: string, options: PairingOptions = {}): Pa
       const token = crypto.randomBytes(32).toString('hex')
       const verification = joinVerificationCode(
         options.fingerprint ?? '',
-        token,
-        String(requestOptions.clientNonce ?? '')
+        String(requestOptions.clientNonce ?? ''),
+        String(requestOptions.serverNonce ?? '')
       )
       devices.push({
         deviceId: deviceIdForToken(token),

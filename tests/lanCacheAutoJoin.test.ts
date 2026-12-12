@@ -293,13 +293,13 @@ async function main(): Promise<void> {
       async () => {
         // A TCP pass-through in front of the daemon (the app speaks TLS end
         // to end, so it cannot see paths) that completes a "manual" join as
-        // the third connection — the POST /api/pair, after the certificate
-        // peek and the ping — opens.
+        // the fourth connection — the POST /api/pair, after the certificate
+        // peek, the ping and the commitment — opens.
         let connections = 0
         const sockets: net.Socket[] = []
         const proxy = net.createServer((client) => {
           connections++
-          if (connections === 3) asOwner()
+          if (connections === 4) asOwner()
           const upstream = net.connect(daemon.port, '127.0.0.1')
           sockets.push(client, upstream)
           client.pipe(upstream).pipe(client)
@@ -522,6 +522,27 @@ async function main(): Promise<void> {
         'and never in the clear'
       )
       asOwner()
+    })
+
+    await check('a renewed token reaches a stream that is already playing', () => {
+      const old = 'a'.repeat(64)
+      const fresh = 'b'.repeat(64)
+      const at = 'https://10.0.0.2:8443'
+      assert.equal(
+        lan.withCurrentStreamToken(`${at}/stream/abc?token=${old}`, fresh),
+        `${at}/stream/abc?token=${fresh}`,
+        'a seek after a renewal asks with the token that still works'
+      )
+      assert.equal(
+        lan.withCurrentStreamToken(`${at}/stream/abc?token=${fresh}`, fresh),
+        `${at}/stream/abc?token=${fresh}`
+      )
+      assert.equal(
+        lan.withCurrentStreamToken(`${at}/api/ping?token=${old}`, fresh),
+        `${at}/api/ping?token=${old}`,
+        'only stream URLs are touched'
+      )
+      assert.equal(lan.withCurrentStreamToken(`${at}/stream/abc`, fresh), `${at}/stream/abc`)
     })
 
     await check('subnet probe: hosts come from this machine’s own private subnets', () => {

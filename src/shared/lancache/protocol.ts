@@ -32,9 +32,17 @@ export interface LanCachePingResponse {
   protocol?: number
 }
 
-/** What POST /api/pair answers. The request carries a device name and the
- *  app's join nonce (for the verification code) — there is no code any
- *  more. The token that comes back authorises NOTHING until an
+/** What POST /api/pair/commit answers: the first half of a join. The
+ *  daemon's nonce is fixed (and hashed into `commitment`) before it sees
+ *  the app's. */
+export interface LanCachePairCommitResponse {
+  commitId?: string
+  commitment?: string
+}
+
+/** What POST /api/pair answers. The request carries a device name, the
+ *  app's join nonce and the commitId (for the verification code) — there is
+ *  no code any more. The token that comes back authorises NOTHING until an
  *  administrator approves it, so the app must store it and then poll GET
  *  /api/pair/status. */
 export interface LanCachePairResponse {
@@ -43,6 +51,8 @@ export interface LanCachePairResponse {
   status?: 'approved' | 'pending'
   /** When the daemon stops honouring the token (the app renews it first). */
   expiresAt?: number
+  /** The nonce committed to by /api/pair/commit, revealed now. */
+  serverNonce?: string
 }
 
 export interface LanCacheDevice {

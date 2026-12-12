@@ -29,9 +29,14 @@ import {
   LANCACHE_TOKEN_LIFETIME_MS,
   certFingerprint,
   joinVerificationCode,
-  newNonce
+  newNonce,
+  serverNonceMatchesCommitment
 } from '../../shared/lancache/pairingProof'
-import type { LanCachePairResponse, LanCachePingResponse } from '../../shared/lancache/protocol'
+import type {
+  LanCachePairCommitResponse,
+  LanCachePairResponse,
+  LanCachePingResponse
+} from '../../shared/lancache/protocol'
 import { readLimitedResponseText } from '../../shared/media-hub/responseLimit'
 
 const CONNECT_TIMEOUT_MS = 10_000
@@ -392,7 +397,21 @@ export async function requestLanCacheJoin(options: {
   if (options.stillWanted && !options.stillWanted()) return null
   const clientNonce = newNonce()
   let paired: LanCachePairResponse
+  let commit: LanCachePairCommitResponse
   try {
+    // The daemon commits to its half of the verification code before it
+    // sees ours (pairingProof.ts says why that order matters).
+    commit = await lanCacheJson<LanCachePairCommitResponse>(
+      `${base}/api/pair/commit`,
+      { method: 'POST' },
+      fingerprint
+    )
+    if (
+      !/^[a-f0-9]{32}$/.test(String(commit.commitId ?? '')) ||
+      !/^[a-f0-9]{64}$/.test(String(commit.commitment ?? ''))
+    ) {
+      throw new Error('The cache server is not taking requests right now. Try again shortly.')
+    }
     paired = await lanCacheJson<LanCachePairResponse>(
       `${base}/api/pair`,
       {
@@ -403,7 +422,8 @@ export async function requestLanCacheJoin(options: {
         // say yes to.
         body: JSON.stringify({
           deviceName: String(options.deviceName || '').slice(0, 64),
-          clientNonce
+          clientNonce,
+          commitId: commit.commitId
         })
       },
       fingerprint
@@ -420,6 +440,18 @@ export async function requestLanCacheJoin(options: {
   if (!/^[a-f0-9]{64}$/.test(token)) {
     throw new Error('The cache server is not taking requests right now. Try again shortly.')
   }
+  // The revealed nonce must be the one committed to first. A daemon (or
+  // somebody in between) that changed it after seeing our nonce could have
+  // picked it to make the codes match, so the join is refused rather than
+  // shown with a code that proves nothing. The request just made is left
+  // pending on the server, where it authorises nothing.
+  const serverNonce = String(paired.serverNonce ?? '')
+  if (!serverNonceMatchesCommitment(serverNonce, String(commit.commitment))) {
+    throw new Error(
+      'The cache server answered the join in a way that could not be checked. Try again; ' +
+        'if it keeps happening, something on this network may be in the way.'
+    )
+  }
   return {
     url: base,
     serverName: String(paired.serverName || ping.serverName || ''),
@@ -427,7 +459,7 @@ export async function requestLanCacheJoin(options: {
     fingerprint,
     status: paired.status === 'pending' ? 'pending' : 'approved',
     tokenExpiresAt: Number(paired.expiresAt) || Date.now() + LANCACHE_TOKEN_LIFETIME_MS,
-    verification: joinVerificationCode(fingerprint, token, clientNonce)
+    verification: joinVerificationCode(fingerprint, clientNonce, serverNonce)
   }
 }
 

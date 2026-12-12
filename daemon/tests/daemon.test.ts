@@ -25,7 +25,10 @@ import {
   type Pairing
 } from '../pairing'
 import { createDaemonServer, unclaimedReminder } from '../server'
-import { joinVerificationCode } from '../../src/shared/lancache/pairingProof'
+import {
+  joinVerificationCode,
+  serverNonceMatchesCommitment
+} from '../../src/shared/lancache/pairingProof'
 import { createItemStore, isEntitled, planEvictions, type StoredItem } from '../storage'
 
 const DAY = 24 * 60 * 60 * 1000
@@ -3217,29 +3220,48 @@ async function tokenLifecycleTest(): Promise<void> {
     const owner = renewed!.token
     assert.equal((await call('/api/admin/claim', owner, { method: 'POST' })).status, 200)
     const clientNonce = 'd'.repeat(64)
+    const commit = (await (
+      await fetch(`${base}/api/pair/commit`, { method: 'POST' })
+    ).json()) as { commitId: string; commitment: string }
+    assert.match(commit.commitment, /^[a-f0-9]{64}$/, 'the daemon commits before it sees our nonce')
     const joined = (await (
       await fetch(`${base}/api/pair`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ deviceName: 'member', clientNonce })
+        body: JSON.stringify({ deviceName: 'member', clientNonce, commitId: commit.commitId })
       })
-    ).json()) as { token: string; status: string; expiresAt: number }
+    ).json()) as { token: string; status: string; expiresAt: number; serverNonce: string }
     assert.equal(joined.status, 'pending')
     assert.ok(joined.expiresAt > Date.now(), 'the join says when its token expires')
+    assert.ok(
+      serverNonceMatchesCommitment(joined.serverNonce, commit.commitment),
+      'the nonce revealed is the one committed to'
+    )
     const listed = (await (await call('/api/admin/devices', owner)).json()) as {
       devices: Array<{ id: string; verification: string; source: string; status: string }>
     }
     const row = listed.devices.find((device) => device.status === 'pending')
     assert.equal(
       row?.verification,
-      joinVerificationCode(fingerprint, joined.token, clientNonce),
+      joinVerificationCode(fingerprint, clientNonce, joined.serverNonce),
       'the administrator sees the code the joining app computes from the same certificate'
     )
     assert.notEqual(
       row?.verification,
-      joinVerificationCode('ef'.repeat(32), joined.token, clientNonce),
+      joinVerificationCode('ef'.repeat(32), clientNonce, joined.serverNonce),
       'and a different certificate (somebody in between) gives a different code'
     )
+    // A commitment is single use: a second join that replays it gets no
+    // server nonce, so no code anybody could compare.
+    const replayed = (await (
+      await fetch(`${base}/api/pair`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ deviceName: 'replay', clientNonce, commitId: commit.commitId })
+      })
+    ).json()) as { token: string; serverNonce?: string }
+    assert.equal(replayed.serverNonce, undefined, 'a used commitment reveals nothing again')
+    assert.equal((await call('/api/pair/withdraw', replayed.token, { method: 'POST' })).status, 200)
     assert.ok(row?.source, 'and where the request came from')
     assert.equal(
       (

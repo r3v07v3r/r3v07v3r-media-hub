@@ -12,8 +12,9 @@
 // Auth model, in one place:
 //  - /api/ping is unauthenticated by design — discovery needs an identity
 //    check before pairing exists, and it exposes nothing but name/version.
-//  - /api/pair is unauthenticated but throttled per source and overall
-//    (see pairing.ts).
+//  - /api/pair/commit and /api/pair are unauthenticated; /api/pair is
+//    throttled per source and overall (see pairing.ts), and the commitments
+//    /api/pair/commit hands out are few, short-lived and single-use.
 //  - every other /api route requires a paired, unexpired bearer token.
 //  - /stream takes the token as a query parameter, because the consumer is
 //    mpv, which cannot send a header — the exact pattern the app already
@@ -28,9 +29,14 @@ import fsp from 'node:fs/promises'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import https from 'node:https'
 
+import crypto from 'node:crypto'
+
 import {
   LANCACHE_PROTOCOL_VERSION,
-  formatVerificationCode
+  NONCE_RE,
+  formatVerificationCode,
+  newNonce,
+  serverNonceCommitment
 } from '../src/shared/lancache/pairingProof'
 
 import type { ActivityTracker } from './activity'
@@ -111,6 +117,11 @@ export function unclaimedReminder(admin: Admin): string | null {
   }
   return 'UNCLAIMED — no administrator yet. Open the app on this network and claim it.'
 }
+
+/** How long a join's server-nonce commitment stays usable, and how many
+ *  are kept at once. */
+const PAIR_COMMIT_TTL_MS = 2 * 60 * 1000
+const MAX_PAIR_COMMITMENTS = 256
 
 function json(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body)
@@ -224,6 +235,25 @@ async function serveFile(
 export function createDaemonServer(deps: ServerDeps): http.Server | https.Server {
   const { storage, jobs, pairing, credentials, activity, serverName, version, admin } = deps
   const log = deps.log ?? defaultLog
+
+  // Server nonces committed to by POST /api/pair/commit and not yet revealed
+  // by POST /api/pair (see pairingProof.ts for why the order matters). Kept
+  // in memory only, few and short-lived: a commitment is needed for the
+  // seconds between the two requests of one join, and an app whose daemon
+  // restarted in between simply asks again. Oldest first, so the cap drops
+  // the stalest when somebody asks for commitments and never uses them.
+  const pairCommitments = new Map<string, { serverNonce: string; at: number }>()
+  const takeServerNonce = (commitId: string): string => {
+    const now = Date.now()
+    for (const [id, entry] of pairCommitments) {
+      if (now - entry.at <= PAIR_COMMIT_TTL_MS) break
+      pairCommitments.delete(id)
+    }
+    const entry = pairCommitments.get(commitId)
+    if (!entry) return ''
+    pairCommitments.delete(commitId)
+    return now - entry.at <= PAIR_COMMIT_TTL_MS ? entry.serverNonce : ''
+  }
 
   // --claim-admin reopened claiming, and the server is open until somebody
   // claims it: any device on the network is let in without approval and
@@ -351,6 +381,21 @@ export function createDaemonServer(deps: ServerDeps): http.Server | https.Server
       return
     }
 
+    if (route === 'POST /api/pair/commit') {
+      // The first half of a join: a server nonce the daemon is bound to
+      // before it sees the app's. Grants nothing and records no device.
+      const serverNonce = newNonce()
+      const commitId = crypto.randomBytes(16).toString('hex')
+      pairCommitments.set(commitId, { serverNonce, at: Date.now() })
+      while (pairCommitments.size > MAX_PAIR_COMMITMENTS) {
+        const oldest = pairCommitments.keys().next().value
+        if (oldest === undefined) break
+        pairCommitments.delete(oldest)
+      }
+      json(res, 200, { commitId, commitment: serverNonceCommitment(serverNonce) })
+      return
+    }
+
     if (route === 'POST /api/pair') {
       const body = await readBody(req)
       const deviceName = String(body.deviceName ?? '')
@@ -361,9 +406,21 @@ export function createDaemonServer(deps: ServerDeps): http.Server | https.Server
       //
       // The device NAME is what the administrator sees in the approval
       // list, so an unnamed request is one nobody can sensibly say yes to.
+      //
+      // The nonces are for the verification code. The server nonce is the
+      // one committed to earlier and is used once; a request without a
+      // (live) commitment or a well-formed client nonce gets no code, and
+      // the administrator sees that it has none.
       const clientNonce = String(body.clientNonce ?? '')
+      const serverNonce = NONCE_RE.test(clientNonce)
+        ? takeServerNonce(String(body.commitId ?? ''))
+        : ''
       const source = req.socket.remoteAddress ?? ''
-      const token = await pairing.requestPairing(deviceName, { source, clientNonce })
+      const token = await pairing.requestPairing(deviceName, {
+        source,
+        clientNonce,
+        serverNonce
+      })
       if (!token) {
         // Throttled, or too many devices already waiting. 429 rather than
         // 403: nothing was refused about this device, it was refused about
@@ -399,7 +456,7 @@ export function createDaemonServer(deps: ServerDeps): http.Server | https.Server
           (autoApprove ? 'joined' : 'asks to join') +
           (requested?.verification
             ? ` — verification code ${formatVerificationCode(requested.verification)}`
-            : ' (no verification code: an older app)')
+            : ' (no verification code)')
       )
       // Every device the reopened window lets in is named in the log, so an
       // administrator recovering the box can see who joined while it was
@@ -418,6 +475,9 @@ export function createDaemonServer(deps: ServerDeps): http.Server | https.Server
         token,
         serverName,
         status: autoApprove ? 'approved' : 'pending',
+        // Revealed only now, after the app's nonce is in: the app checks it
+        // against the commitment it was given first.
+        ...(serverNonce ? { serverNonce } : {}),
         expiresAt: requested?.expiresAt ?? 0
       })
       return
