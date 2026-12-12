@@ -612,6 +612,11 @@ export function shouldAdoptAsPlayhead({
 // than the renderer-/TorBox-supplied strings that guard defends against,
 // but the check still has to be for real, not just "looks like our URL."
 const activeCacheTokens = new Set<string>()
+/** Sessions warmSessionStart is writing into right now. Kept apart from
+ *  activeCacheTokens, which also vouches for a token's loopback URL — a
+ *  warming session has no server behind it — but spared by every sweep the
+ *  same way, so a Clear or prune cannot remove the directory mid-write. */
+const warmingTokens = new Set<string>()
 
 // `?cached=1` is the thumbnail reader's mark — see serveRange's cachedOnly.
 const OWN_CACHE_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/stream\/([a-f0-9]{64})(?:\?cached=1)?$/
@@ -680,6 +685,14 @@ export interface StreamCache {
    *  serveRange's cachedOnly mode, not this. False whenever the answer
    *  cannot be estimated at all (no duration or length yet). */
   isPositionCached(seconds: number): boolean
+  /** Whether every byte from about this playback position to the end of the
+   *  file is already here — the moment the upstream connection has nothing
+   *  left to do for this title. The next-episode prefetch waits for it, so
+   *  warming the next file never takes bandwidth the film still needs. A
+   *  couple of chunks before the estimated byte are included, since a
+   *  timestamp only says roughly where a variable-bitrate file is. False
+   *  while the length or rate is unknown. */
+  isCachedToEnd(seconds: number): boolean
   /**
    * Supplies the media duration after start(), which is what the retention
    * window needs to convert its behind/ahead *seconds* into bytes.
@@ -2008,6 +2021,18 @@ export function createStreamCache({
       if (!token || !rate || !Number.isFinite(seconds) || seconds < 0) return false
       return chunks.get(chunkIndexForByte(Math.floor(seconds * rate))) === 'ready'
     },
+    isCachedToEnd: (seconds) => {
+      if (!token || totalBytes === null) return false
+      if (downloadComplete) return true
+      const rate = bytesPerSecond()
+      if (!rate || !Number.isFinite(seconds) || seconds < 0) return false
+      const from = Math.max(0, chunkIndexForByte(Math.floor(seconds * rate)) - 2)
+      const last = chunkIndexForByte(totalBytes - 1)
+      for (let i = from; i <= last; i++) {
+        if (chunks.get(i) !== 'ready') return false
+      }
+      return true
+    },
     setDuration: (value: number | undefined) => {
       const seconds = Number(value)
       if (Number.isFinite(seconds) && seconds > 0) durationSeconds = seconds
@@ -2021,6 +2046,202 @@ export function createStreamCache({
     startLocal,
     applyStoragePolicy
   }
+}
+
+/** What warmSessionStart did, for the log and the measurement. */
+export interface WarmSessionResult {
+  /** The session directory written into ('' when nothing was). */
+  token: string
+  totalBytes: number | null
+  /** Chunks fetched by this call; chunks already on disk are not counted. */
+  chunksWritten: number
+  /** Why nothing (more) was fetched, when that is the answer. */
+  skipped?: 'memory-mode' | 'no-length' | 'already-cached' | 'cancelled'
+}
+
+interface WarmSessionOptions {
+  /** How much of the front of the file to fetch: the container header and
+   *  the first seconds of picture, which is what the player reads before
+   *  it shows a frame. Rounded up to whole chunks. */
+  headBytes: number
+  /** Also fetch the last chunk — an MKV's Cues or a non-faststart MP4's moov
+   *  live there, and the player reads them while opening. */
+  tail: boolean
+  /** Checked between chunks: false stops the warm-up where it is, keeping
+   *  what has been written. */
+  proceed: () => boolean
+  signal: AbortSignal
+  fetchImpl?: typeof fetch
+  resolveHost?: (host: string) => Promise<string[]>
+  randomBytesImpl?: typeof crypto.randomBytes
+}
+
+/**
+ * Fetches the first and last chunks of a file into a cache session of its
+ * own on disk, ahead of anyone playing it — the next-episode prefetch.
+ *
+ * Nothing here touches the playing session: there is one StreamCache and one
+ * upstream connection for the film on screen, and this writes a separate
+ * session directory with its own token over its own connection to a
+ * different link. What makes the bytes useful is the reuse path that already
+ * exists. The manifest is the one play:stream would write (same content key,
+ * same release, same length), so when the episode is played its
+ * StreamCache.start finds this session through findReusableSession, adopts
+ * the chunks, and the first read the player makes is served from disk. When
+ * a session for the same content and length is already on disk it is warmed
+ * in place rather than duplicated, so the two cannot disagree about which
+ * one is adopted.
+ *
+ * Disk only. Memory mode ("do not keep media on this device") means exactly
+ * that, and a session in RAM cannot outlive the one before it anyway.
+ *
+ * The caller must stop this (signal) before a StreamCache.start for the same
+ * content runs: both write chunk files by the same names.
+ */
+export async function warmSessionStart(
+  url: string,
+  meta: CacheSessionMeta,
+  {
+    headBytes,
+    tail,
+    proceed,
+    signal,
+    fetchImpl = globalThis.fetch,
+    resolveHost = defaultResolveHost,
+    randomBytesImpl = crypto.randomBytes
+  }: WarmSessionOptions
+): Promise<WarmSessionResult> {
+  if (memoryModeEnabled())
+    return { token: '', totalBytes: null, chunksWritten: 0, skipped: 'memory-mode' }
+  const root = cacheRootDir()
+  const totalBytes = await probeTotalBytes(url, signal, fetchImpl, resolveHost)
+  if (totalBytes === null || totalBytes <= 0) {
+    return { token: '', totalBytes: null, chunksWritten: 0, skipped: 'no-length' }
+  }
+  const existing = await findReusableSession(root, meta, totalBytes)
+  const token = existing || randomBytesImpl(32).toString('hex')
+  const lastIndex = chunkIndexForByte(totalBytes - 1)
+  const headChunks = Math.min(lastIndex + 1, Math.max(1, Math.ceil(headBytes / CHUNK_BYTES)))
+  const wanted: number[] = []
+  for (let i = 0; i < headChunks; i++) wanted.push(i)
+  if (tail && lastIndex >= headChunks) wanted.push(lastIndex)
+
+  const expectedSize = (index: number): number =>
+    index === lastIndex ? totalBytes - index * CHUNK_BYTES : CHUNK_BYTES
+  const missing: number[] = []
+  for (const index of wanted) {
+    try {
+      if ((await fsp.stat(chunkFilePath(root, token, index))).size === expectedSize(index)) continue
+    } catch {
+      // Not there: fetch it.
+    }
+    missing.push(index)
+  }
+  if (!missing.length) return { token, totalBytes, chunksWritten: 0, skipped: 'already-cached' }
+
+  warmingTokens.add(token)
+  let chunksWritten = 0
+  try {
+    if (!existing) {
+      await fsp.mkdir(sessionDir(root, token), { recursive: true })
+      const stored: StoredMeta = { ...meta, totalBytes, createdAt: Date.now() }
+      await fsp.writeFile(metaFilePath(root, token), JSON.stringify(stored))
+    }
+    // Contiguous runs, one ranged request each: the head is one request and
+    // the tail another, never a reconnect per chunk.
+    const runs: Array<[number, number]> = []
+    for (const index of missing) {
+      const run = runs.at(-1)
+      if (run && run[1] === index - 1) run[1] = index
+      else runs.push([index, index])
+    }
+    for (const [first, last] of runs) {
+      if (!proceed() || signal.aborted) {
+        return { token, totalBytes, chunksWritten, skipped: 'cancelled' }
+      }
+      const start = first * CHUNK_BYTES
+      const end = Math.min(totalBytes, (last + 1) * CHUNK_BYTES) - 1
+      const response = await fetchMediaWithRetry(
+        url,
+        { headers: { Range: `bytes=${start}-${end}` }, signal },
+        fetchImpl,
+        resolveHost
+      )
+      const verdict = inspectRangeReply(
+        response.status,
+        response.headers.get('content-range'),
+        start,
+        totalBytes
+      )
+      if (verdict.problem || !response.body) {
+        await response.body?.cancel().catch(() => {})
+        throw new Error(`Upstream ${verdict.problem ?? 'sent no body'} (warming bytes=${start}-)`)
+      }
+      const reader = response.body.getReader()
+      const pieces: Buffer[] = []
+      let held = 0
+      let index = first
+      try {
+        while (index <= last) {
+          if (!proceed() || signal.aborted) {
+            return { token, totalBytes, chunksWritten, skipped: 'cancelled' }
+          }
+          const { done, value } = await reader.read()
+          if (value) {
+            pieces.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+            held += value.byteLength
+          }
+          const need = expectedSize(index)
+          if (held >= need) {
+            const joined = Buffer.concat(pieces, held)
+            pieces.length = 0
+            const rest = joined.subarray(need)
+            if (rest.length) pieces.push(rest)
+            held = rest.length
+            await diskChunkStore.write(root, token, index, joined.subarray(0, need))
+            chunksWritten += 1
+            index += 1
+            continue
+          }
+          if (done) break
+        }
+      } finally {
+        await reader.cancel().catch(() => {})
+      }
+    }
+    return { token, totalBytes, chunksWritten }
+  } catch (error) {
+    if (signal.aborted) return { token, totalBytes, chunksWritten, skipped: 'cancelled' }
+    throw error
+  } finally {
+    warmingTokens.delete(token)
+  }
+}
+
+/** The file's length from a HEAD, or from a one-byte ranged GET when the
+ *  host refuses HEAD. Null when neither says. */
+async function probeTotalBytes(
+  url: string,
+  signal: AbortSignal,
+  fetchImpl: typeof fetch,
+  resolveHost: (host: string) => Promise<string[]>
+): Promise<number | null> {
+  try {
+    const head = await fetchMediaWithRetry(url, { method: 'HEAD', signal }, fetchImpl, resolveHost)
+    const length = Number(head.headers.get('content-length'))
+    if (head.ok && Number.isFinite(length) && length > 0) return length
+  } catch (error) {
+    if (signal.aborted) throw error
+  }
+  const ranged = await fetchMediaWithRetry(
+    url,
+    { headers: { Range: 'bytes=0-0' }, signal },
+    fetchImpl,
+    resolveHost
+  )
+  await ranged.body?.cancel().catch(() => {})
+  const match = /\/(\d+)$/.exec(ranged.headers.get('content-range') ?? '')
+  return match ? Number(match[1]) : null
 }
 
 /**
@@ -2089,7 +2310,7 @@ export async function sweepRoot(
         continue
       }
       if (!entry.isDirectory() || !SESSION_TOKEN_RE.test(entry.name)) continue
-      if (activeCacheTokens.has(entry.name)) continue
+      if (activeCacheTokens.has(entry.name) || warmingTokens.has(entry.name)) continue
       if (cutoff !== null) {
         // The directory's own mtime, not a stat of every chunk inside it:
         // chunk writes land by rename-into-directory and evictions remove
