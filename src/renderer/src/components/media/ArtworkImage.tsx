@@ -6,6 +6,7 @@ import {
   ARTWORK_RETRY_MS,
   type ArtworkLoadState
 } from './artworkRetry'
+import { observeSkeleton } from './skeletonInView'
 
 interface ArtworkImageProps {
   /** Resolved artwork URL (poster/backdrop/thumbnail/logo). Pass through
@@ -94,7 +95,7 @@ export function ArtworkImage({
   return (
     <div className={`${styles.wrap} ${className ?? ''}`}>
       {showSkeleton && (
-        <div className={styles.skeleton} aria-hidden="true">
+        <div className={styles.skeleton} aria-hidden="true" ref={observeSkeleton}>
           <span className={styles.skeletonSweep} />
         </div>
       )}
