@@ -43,7 +43,8 @@ export function MediaCard({
   showKind = false,
   showProvenance = false,
   originLabel,
-  part
+  part,
+  displayTitle
 }: {
   media: MediaItem
   reason?: string
@@ -65,12 +66,18 @@ export function MediaCard({
    *  returns to this season rather than the show's first card (see
    *  browsingContext's focusedItemId). */
   part?: { key: string; label: string; season: number; episode: number; status: WatchStatus }
+  /** The name to show, when it should differ from the catalogue's. Display
+   *  only: media.title is what playback searches for streams by, so the
+   *  item itself is never renamed. Collections uses this to tell apart
+   *  works Cinemeta gives one bare name (three "Star Trek"s). */
+  displayTitle?: string
 }) {
   const { plannedSources, myList, dislikedIds, toggleDisliked, pushNotification, activeProfileId } =
     useAppState()
   const { openDetail, startPartyPlayback, openContextMenu, continueWatching, resolvingMedia } =
     useAppState()
   const artwork = resolveArtwork(media)
+  const title = displayTitle || media.title
   const isResolving = resolvingMedia?.id === media.id
 
   // One label for however many services agree, because three chips in a
@@ -147,14 +154,14 @@ export function MediaCard({
           if (e.key === 'Enter') openDetail(media, originLabel, part?.season)
         }}
         onContextMenu={handleContextMenu}
-        aria-label={`${media.title}${part ? `, ${part.label}` : ''}, ${media.matchPercentage ?? 0} percent match${
+        aria-label={`${title}${part ? `, ${part.label}` : ''}, ${media.matchPercentage ?? 0} percent match${
           disliked ? ', not interested' : ''
         }`}
       >
         <ArtworkImage
           src={artwork.backdropUrl ?? artwork.posterUrl}
           alt=""
-          fallbackTitle={media.title}
+          fallbackTitle={title}
           artTint={media.artTint}
           sizes="240px"
           className={styles.cardArtImage}
@@ -244,7 +251,7 @@ export function MediaCard({
               {reason}
             </span>
           )}
-          <span className={styles.cardTitle}>{media.title}</span>
+          <span className={styles.cardTitle}>{title}</span>
           {part && <span className={styles.cardPart}>{part.label}</span>}
           {/* What it is, and where it came from, on one row: the kind for a
               list that holds all three, and — on the Planned tab only — the
