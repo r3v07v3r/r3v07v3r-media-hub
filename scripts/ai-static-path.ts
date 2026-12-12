@@ -32,6 +32,9 @@ export function resolveStaticPath(serveDir: string, rawUrl: string | undefined):
     return null
   }
   if (urlPath.includes('\0')) return null
+  // A backslash is a separator on Windows and a plain character elsewhere; treat it as one
+  // everywhere, so `/..\\..\\.env.local` is refused on every platform, not only on Windows.
+  urlPath = urlPath.replace(/\\/g, '/')
   const root = path.resolve(serveDir)
   const resolved = path.resolve(root, '.' + (urlPath.startsWith('/') ? '' : '/') + urlPath)
   return isInsideRoot(root, resolved) ? resolved : null
