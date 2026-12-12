@@ -24,7 +24,7 @@ import { RequiresSetup } from '@renderer/components/layout/RequiresSetup'
 import { useAppState } from '@renderer/context/AppStateContext'
 import { missingServices, useServiceReadiness } from '@renderer/hooks/useServiceReadiness'
 import { SETUP_PLACES } from '@renderer/lib/setupPlaces'
-import { SCROBBLERS_NAMED, TRACKERS_NAMED } from '@renderer/lib/traktOffered'
+import { SCROBBLERS_NAMED, TRACKERS_NAMED, TRAKT_OFFERED } from '@renderer/lib/traktOffered'
 import styles from '@renderer/routes/Settings.module.css'
 import own from './WatchlistSyncSection.module.css'
 
@@ -232,7 +232,11 @@ export function WatchlistSyncSection() {
       {report && (
         <>
           <ul className={styles.watchlistReport}>
-            {report.services.map((service) => (
+            {/* A service that is not on offer (traktOffered.ts) and was never
+                connected gets no row: its Set up button would lead nowhere. */}
+            {report.services
+              .filter((service) => service.connected || service.service !== 'trakt' || TRAKT_OFFERED)
+              .map((service) => (
               <li key={service.service} className={service.error ? styles.reportError : undefined}>
                 <span>{SERVICE_LABELS[service.service]}</span>
                 {service.connected ? (
