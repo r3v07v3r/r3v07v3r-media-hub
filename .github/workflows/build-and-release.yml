@@ -1,9 +1,9 @@
 name: Build and release
 
 # Reusable release tail shared by preview.yml and promote-to-stable.yml:
-# checkout at `ref`, stamp package.json to `version`, build the installer,
-# and publish it as a GitHub release targeting `target`. Pre-created as a
-# draft and undrafted last so the release never appears to
+# checkout at `ref`, stamp package.json to `version`, generate the release
+# note, build the installer, and publish it as a GitHub release targeting
+# `target`. Pre-created as a draft and undrafted last so the release never appears to
 # update-checkers with assets still missing — the same reasoning that was
 # previously duplicated in both callers. `attach-daemon` additionally
 # pulls in this run's `daemon-*` artifacts (Preview only — Stable ships
@@ -26,7 +26,10 @@ on:
         required: true
         type: string
       notes:
-        description: Release notes body
+        description: >-
+          Fallback release-notes body, used only when there is nothing to
+          summarise since the previous tag. The body is normally generated
+          from the commits themselves - see the "Write the release note" step.
         required: true
         type: string
       prerelease:
@@ -106,6 +109,31 @@ jobs:
       - name: Build
         run: npm run build
 
+      # BEFORE electron-builder, so the note ships inside the build it
+      # describes. Without this step resources/release-notes.txt was never
+      # written — it is gitignored and this script is its only writer — so
+      # every installer shipped without one and the About card's
+      # "what changed" was permanently blank.
+      #
+      # The same text becomes the GitHub release body below, so the two can
+      # never disagree; `notes` is only the fallback for a release with
+      # nothing to summarise. Passed on as a file rather than a step output
+      # because commit subjects are untrusted shell input — nothing here is
+      # interpolated into a command line.
+      - name: Write the release note into resources/
+        shell: bash
+        env:
+          FALLBACK_NOTES: ${{ inputs.notes }}
+        run: |
+          npm run release-notes > /dev/null
+          if [ -s resources/release-notes.txt ]; then
+            cp resources/release-notes.txt "$RUNNER_TEMP/release-body.txt"
+          else
+            printf '%s\n' "$FALLBACK_NOTES" > "$RUNNER_TEMP/release-body.txt"
+          fi
+          echo "Release body:"
+          cat "$RUNNER_TEMP/release-body.txt"
+
       # Pre-created as a draft: electron-builder uploading multiple assets
       # to a release that doesn't exist yet races to create it, which
       # GitHub's API intermittently 422s on.
@@ -118,17 +146,9 @@ jobs:
             --repo "${{ github.repository }}" \
             --target "${{ inputs.target }}" \
             --title "${{ inputs.version }}" \
-            --notes "${{ inputs.notes }}" \
+            --notes-file "$RUNNER_TEMP/release-body.txt" \
             --draft \
             ${{ inputs.prerelease && '--prerelease' || '' }}
-
-      # BEFORE electron-builder, so the note ships inside the build it
-      # describes. Without this step resources/release-notes.txt was never
-      # written — it is gitignored and this script is its only writer — so
-      # every installer shipped without one and the About card's
-      # "what changed" was permanently blank.
-      - name: Write the release note into resources/
-        run: npm run release-notes
 
       - name: Build installer and upload assets to the draft
         run: npx electron-builder --win --publish always
