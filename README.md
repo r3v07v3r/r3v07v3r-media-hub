@@ -395,8 +395,11 @@ Playback is mpv, embedded inside the app's own window on Windows; there is no tr
 
 Simkl and MyAnimeList connect in one click: press **Connect** under **Control centre → Accounts →
 Tracking** and finish signing in in your browser (Simkl shows a short code to enter there). If Simkl's
-daily request limit is used up, a note says so and when it resets. Trakt still needs its own API
-application: create one on Trakt's developer site and enter its Client ID and client secret.
+daily request limit is used up, a note says so and when it resets. Trakt is not offered in this
+build: connecting it needs a Client ID and secret from a Trakt API application, so its card, its
+notices and its export-file import stay hidden until the app ships its own client ID. An install
+that already has Trakt credentials saved keeps its card and keeps syncing, and the Trakt notes
+below apply to it.
 
 | Service         | What it does                                                                                                                                                                                                                                                                                                                                                                      |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
