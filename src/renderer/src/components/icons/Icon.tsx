@@ -90,6 +90,8 @@ const PATHS: Record<string, string> = {
   sort: '<path d="M6 4v16M6 4l-3 3M6 4l3 3M18 20V4M18 20l-3-3M18 20l3-3"/>',
   expand: '<path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/>',
   collapse: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  // Exit-fullscreen: the four corners turned inward, expand's opposite.
+  shrink: '<path d="M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5"/>',
   // Fit-mode toggle (Fit / Fill / Stretch) — an outer frame (the player
   // window) with an inner one (the video content) so the glyph reads as
   // "how the picture sits inside the frame" regardless of which mode is
