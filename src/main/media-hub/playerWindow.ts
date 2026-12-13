@@ -50,6 +50,7 @@ import { APP_SCHEME } from '../appProtocol'
 import { MEDIA_HUB_CHANNELS } from '../../shared/media-hub/ipc-channels'
 import { PLAYER_OVERLAY_ROUTE } from '../../shared/media-hub/playerRoute'
 import { isAllowedExternalUrl } from './security'
+import { installPermissionHandler } from './permissions'
 import { logError } from './logger'
 
 let overlayWindow: BrowserWindow | null = null
@@ -238,9 +239,9 @@ export function openPlayerOverlay(parent: BrowserWindow): BrowserWindow {
         : url.startsWith(`${APP_SCHEME}://`)
     if (!isOwnOrigin) event.preventDefault()
   })
-  win.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) =>
-    callback(false)
-  )
+  // Same session as the main window: install the shared handler rather than
+  // a deny-all that would replace the main window's (see permissions.ts).
+  installPermissionHandler(win.webContents.session)
 
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     win.loadURL(`${process.env['ELECTRON_RENDERER_URL']}/${PLAYER_OVERLAY_ROUTE}`)
