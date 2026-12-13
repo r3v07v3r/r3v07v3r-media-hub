@@ -7,6 +7,7 @@ import { useAppState } from '@renderer/context/AppStateContext'
 import { Icon } from '@renderer/components/icons/Icon'
 import { useReducedMotion } from '@renderer/hooks/useReducedMotion'
 import { resolveArtwork } from '@renderer/lib/artwork'
+import { tileArtUrl } from '@renderer/lib/artwork/tileArt'
 import { ArtworkImage } from '@renderer/components/media/ArtworkImage'
 import { WatchStatusBadge } from '@renderer/components/media/WatchStatusBadge'
 import { getWatchStatus } from '@renderer/lib/mediaHub/watchStatus'
@@ -427,7 +428,7 @@ export function MoodBrowser() {
                       aria-label={`Open details for ${media.title}`}
                     >
                       <ArtworkImage
-                        src={artwork.backdropUrl ?? artwork.posterUrl}
+                        src={tileArtUrl(artwork)}
                         alt=""
                         fallbackTitle={media.title}
                         artTint={media.artTint}
