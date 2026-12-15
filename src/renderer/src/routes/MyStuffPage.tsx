@@ -97,6 +97,10 @@ function HistoryList() {
   // argument, so the version rides in it rather than as a second one.
   const { libraryKey, watchStatusVersion, openDetail } = useAppState()
   const { plays, loaded, remove } = useMediaHubPlays(`${libraryKey}:w${watchStatusVersion}`)
+  // History restores its own Back position, once its rows are drawn: the
+  // page-level restore would scroll the short "Reading your history…" page
+  // and spend the pending origin before the list arrived.
+  useRestoreBrowsingOrigin(loaded)
   if (!loaded) return <p className={styles.empty}>Reading your history…</p>
   if (plays.length === 0) {
     return (
@@ -710,7 +714,7 @@ export default function MyStuffPage() {
     : 'planned'
   const setTab = (next: TabId): void =>
     setSearch(next === 'planned' ? {} : { tab: next }, { replace: true })
-  useRestoreBrowsingOrigin(true)
+  useRestoreBrowsingOrigin(tab !== 'history')
 
   // Global defaults only, no per-page override — same as the Mood Browser.
   // Except Hide Disliked, which never applies here: these tabs are the
