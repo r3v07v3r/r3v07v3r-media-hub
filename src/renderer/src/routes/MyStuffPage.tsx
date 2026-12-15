@@ -12,6 +12,7 @@
 // one destination.
 
 import { useEffect, useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useAppState } from '@renderer/context/AppStateContext'
 import { RequiresSetup } from '@renderer/components/layout/RequiresSetup'
 import { useServiceReadiness } from '@renderer/hooks/useServiceReadiness'
@@ -94,7 +95,7 @@ function HistoryList() {
   // appends a play, and the 80% mark during playback does so while this
   // tab can be sitting open behind the film. The key is the hook's one
   // argument, so the version rides in it rather than as a second one.
-  const { libraryKey, watchStatusVersion } = useAppState()
+  const { libraryKey, watchStatusVersion, openDetail } = useAppState()
   const { plays, loaded, remove } = useMediaHubPlays(`${libraryKey}:w${watchStatusVersion}`)
   if (!loaded) return <p className={styles.empty}>Reading your history…</p>
   if (plays.length === 0) {
@@ -106,18 +107,34 @@ function HistoryList() {
     <ol className={styles.history}>
       {plays.map((play) => (
         <li key={play.playId} className={styles.historyRow}>
-          <div className={styles.historyArt}>
-            {play.poster ? <img src={play.poster} alt="" /> : null}
-          </div>
-          <div className={styles.historyBody}>
-            <span className={styles.historyTitle}>
-              {play.title}
-              {episodeLabel(play) ? (
-                <span className={styles.historyEpisode}>{episodeLabel(play)}</span>
-              ) : null}
-            </span>
-            <span className={styles.historyWhen}>{playedWhen(play.watchedAt)}</span>
-          </div>
+          <button
+            type="button"
+            className={styles.historyOpen}
+            // A play row carries an id, a kind and the season it was in, so
+            // the title opens on that season (the same navigation hint a
+            // later-season anime link leaves; the detail page ignores it
+            // when the title has no such season and picks as usual).
+            onClick={() =>
+              openDetail(
+                { id: play.contentId, mediaKind: play.type } as MediaItem,
+                undefined,
+                play.season ?? undefined
+              )
+            }
+          >
+            <div className={styles.historyArt}>
+              {play.poster ? <img src={play.poster} alt="" /> : null}
+            </div>
+            <div className={styles.historyBody}>
+              <span className={styles.historyTitle}>
+                {play.title}
+                {episodeLabel(play) ? (
+                  <span className={styles.historyEpisode}>{episodeLabel(play)}</span>
+                ) : null}
+              </span>
+              <span className={styles.historyWhen}>{playedWhen(play.watchedAt)}</span>
+            </div>
+          </button>
           <button
             type="button"
             className={styles.remove}
@@ -683,7 +700,16 @@ export default function MyStuffPage() {
   // settling (first seed on a fresh database included) is exactly when
   // an early empty answer stops being true.
   const indexRevision = `${catalogKindStates.movie}:${catalogKindStates.series}:${catalogKindStates.anime}`
-  const [tab, setTab] = useState<TabId>('planned')
+  // The tab lives in the URL (?tab=history) rather than in local state, so
+  // opening a title from a tab and pressing Back lands on that same tab:
+  // the browsing trail records the route with its search string.
+  const [search, setSearch] = useSearchParams()
+  const requestedTab = search.get('tab')
+  const tab: TabId = TABS.some((entry) => entry.id === requestedTab)
+    ? (requestedTab as TabId)
+    : 'planned'
+  const setTab = (next: TabId): void =>
+    setSearch(next === 'planned' ? {} : { tab: next }, { replace: true })
   useRestoreBrowsingOrigin(true)
 
   // Global defaults only, no per-page override — same as the Mood Browser.
