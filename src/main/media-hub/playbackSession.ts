@@ -49,7 +49,8 @@ import { metadata } from './catalog'
 import { nextEpisodeInOrder, type NextEpisodeRef } from '../../shared/media-hub/nextEpisode'
 import { hasAired } from '../../shared/media-hub/catalog-logic'
 import { reportPreparation } from './playbackProgress'
-import { captureThumbnail, mpvPath } from './mpv'
+import { mpvPath } from './mpv'
+import { ScrubThumbnailer } from './scrubThumbnailer'
 import {
   addSubtitleFileToPlayer,
   applyStoredNightMode,
@@ -124,6 +125,9 @@ const streamCache = createStreamCache({ fetchImpl: lanCacheAwareFetch })
 
 // The scrub-bar thumbnail's serialiser — see the playbackThumbnail handler.
 let thumbnailRequest = 0
+// One hidden mpv kept open on the title for scrub previews — see
+// scrubThumbnailer.ts. Closed whenever playback stops.
+const scrubThumbnailer = new ScrubThumbnailer(mpvPath)
 let thumbnailInFlight: Promise<void> = Promise.resolve()
 
 // StreamCache's local server URL for the current title — what mpv actually
@@ -552,6 +556,7 @@ async function openPlayback(
     // whose cache session a stop here would end).
     if (openSequence === mine) {
       activeCacheUrl = ''
+      scrubThumbnailer.dispose()
       await Promise.all([streamCache.stop(), stopPlayerSession()]).catch(() => {})
     }
     throw new PlaybackSupersededError()
@@ -679,6 +684,7 @@ export async function stopPlayback(deleteCache = false): Promise<void> {
   // for the rest of the session with nothing playing to explain it.
   setPressure('playback', 'idle')
   activeCacheUrl = ''
+  scrubThumbnailer.dispose()
   activeMediaTracks = { video: [], audio: [], subtitle: [], probed: false }
   // Nothing is playing to get the next episode ready for. What it already
   // wrote stays: a press of Next is often a stop and a play.
@@ -874,7 +880,7 @@ export function registerPlaybackIpc(): void {
       // anything not on disk — which is exact, where the estimate (a
       // timestamp against the file's average rate) cannot be.
       if (!streamCache.isPositionCached(at)) return null
-      const capture = captureThumbnail(mpvPath, `${activeCacheUrl}?cached=1`, at)
+      const capture = scrubThumbnailer.capture(`${activeCacheUrl}?cached=1`, at)
       thumbnailInFlight = capture.then(
         () => undefined,
         () => undefined

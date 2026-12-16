@@ -105,8 +105,12 @@ const CHAPTER_RESTART_SECONDS = 5
  *  would be a real part of the episode. */
 const UP_NEXT_FALLBACK_MIN_DURATION = 300
 /** Scrub previews are bucketed so hovering along the bar reuses frames instead
- *  of asking for one per pixel — each is a separate short-lived process. */
-const THUMBNAIL_BUCKET_SECONDS = 5
+ *  of asking for one per pixel.
+ *  Three seconds apart: at five, a quick cut or a scene change between two
+ *  frames was easy to skip past when hunting for a spot. Captures are only
+ *  ever made for the bucket under the pointer (debounced, one at a time),
+ *  so a finer grid costs nothing until someone hovers there. */
+const THUMBNAIL_BUCKET_SECONDS = 3
 const SCRUB_PREVIEW_WIDTH = 160
 /** The subtitle timing steps, smallest first. One 0.25 s step was all there
  *  was, under a bare − and +: a subtitle from another copy of a film is
@@ -1379,7 +1383,10 @@ function PlayerControls() {
   const cardNext = autoplay ?? (creditsSkip || nearEndUnmarked ? upNext : null)
 
   // --- Scrub-bar thumbnail previews ----------------------------------------
-  const thumbnailCache = useRef(new Map<string, string | null>())
+  // Only frames that came back are kept. A null was cached here too, so a
+  // spot whose request was overtaken by a faster hover, or that was not
+  // downloaded yet, stayed blank for the rest of the title.
+  const thumbnailCache = useRef(new Map<string, string>())
   const scrubRequest = useRef(0)
   const scrubDebounce = useRef<ReturnType<typeof setTimeout> | null>(null)
   const handleScrubberHover = useCallback(
@@ -1411,18 +1418,19 @@ function PlayerControls() {
       if (cached !== undefined) return
       if (scrubDebounce.current) clearTimeout(scrubDebounce.current)
       const requestId = ++scrubRequest.current
-      // Debounced because each capture is its own short-lived mpv process, and
-      // it competes with playback for StreamCache's single fill cursor.
+      // A short debounce so a sweep along the bar asks only for where the
+      // pointer settles. Each frame is a seek in one kept-open mpv (~50 ms),
+      // not a process of its own, so this no longer needs to be long.
       scrubDebounce.current = setTimeout(() => {
         window.api?.mediaHub?.playback
           .thumbnail(bucket)
           .then((url) => {
-            thumbnailCache.current.set(cacheKey, url)
+            if (url) thumbnailCache.current.set(cacheKey, url)
             if (scrubRequest.current !== requestId) return
             setPreview((current) => (current ? { ...current, url } : current))
           })
           .catch(() => {})
-      }, 250)
+      }, 60)
     },
     [chapterRanges, duration, mediaKey]
   )

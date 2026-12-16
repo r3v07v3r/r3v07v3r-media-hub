@@ -6,7 +6,7 @@
 // by construction.
 //
 // Read from StreamCache's own local origin, not the remote debrid link
-// directly — the same reasoning captureThumbnail already established: one
+// directly — the same reasoning the scrub previews already established: one
 // connection to the remote source, reused, rather than a second one opened
 // just for this. A request for the LAST 64KB is not a special case to that
 // cache: it is the same kind of out-of-order read a person scrubbing to the
