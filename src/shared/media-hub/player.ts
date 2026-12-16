@@ -426,8 +426,8 @@ export type PlayerCommand =
    */
   | { type: 'set-ab-loop'; a: number | null; b: number | null }
   /** Saves the frame on screen right now to disk. Captures the LIVE playing
-   *  instance, unlike the scrub-bar preview thumbnails (see mpv.ts's
-   *  captureThumbnail) — a screenshot IS a request to save whatever is
+   *  instance, unlike the scrub-bar preview thumbnails (see
+   *  scrubThumbnailer.ts) — a screenshot IS a request to save whatever is
    *  currently showing, where a preview is not allowed to move it. */
   | { type: 'screenshot' }
   /** Listens to the last few minutes of the film around the playhead and
