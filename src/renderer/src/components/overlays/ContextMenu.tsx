@@ -22,6 +22,8 @@ export function ContextMenu() {
     toggleDisliked,
     dislikedIds,
     markContinueWatching,
+    continueWatching,
+    dropContinueWatching,
     setTitleStatus,
     pushNotification,
     openDetail,
@@ -109,6 +111,11 @@ export function ContextMenu() {
           : 'Mark all watched',
       onSelect: () => setTitleStatus(media, watched ? 'unwatched' : 'watched')
     },
+    // Started and not going to be finished: Not interested, said the way a
+    // title in progress means it, with its own toast.
+    ...(!disliked && continueWatching.some((c) => c.media.id === media.id)
+      ? [{ icon: 'x', label: 'Drop (stop watching)', onSelect: () => dropContinueWatching(media) }]
+      : []),
     {
       icon: 'thumbs-down',
       label: disliked ? 'Remove dislike' : 'Not interested',

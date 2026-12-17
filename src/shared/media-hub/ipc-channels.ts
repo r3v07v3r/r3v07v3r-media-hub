@@ -201,6 +201,9 @@ export const MEDIA_HUB_CHANNELS = {
   trackingSetTitleStatus: 'mediahub:tracking:set-title-status',
   trackingGetPosition: 'mediahub:tracking:get-position',
   trackingSavePosition: 'mediahub:tracking:save-position',
+  /** Remove from Continue Watching: the title stays out of the row until an
+   *  episode is watched after this moment. Lists and history are untouched. */
+  trackingDismissContinue: 'mediahub:tracking:dismiss-continue',
   trackingListPositions: 'mediahub:tracking:list-positions',
   trackingReconcileCheck: 'mediahub:tracking:reconcile-check',
   trackingReconcileResolve: 'mediahub:tracking:reconcile-resolve',

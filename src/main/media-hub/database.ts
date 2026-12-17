@@ -923,6 +923,11 @@ export interface MediaHubDatabase {
    *  Rows for a show played without an episode come back too; the caller
    *  keeps the ones the catalog says are films. */
   filmsInProgress(): FilmInProgress[]
+  /** Remove from Continue Watching: keeps `id` out of the row until an
+   *  episode of it is watched after `now`. */
+  dismissContinue(id: string, now?: Date): void
+  /** content id -> when it was last taken out of Continue Watching. */
+  continueDismissals(): Map<string, string>
   /** `durable: true` for the few rows in here that are a record of
    *  something a person decided rather than something refetched — see the
    *  `durable` helper in createDatabase. catalog_cache is a general
@@ -1188,6 +1193,8 @@ interface PreparedQueries {
   abandoned: StatementSync
   listPositions: StatementSync
   filmsInProgress: StatementSync
+  dismissContinue: StatementSync
+  continueDismissals: StatementSync
 }
 
 /**
@@ -1829,6 +1836,13 @@ export function createDatabase(filename: string, defaultProfileId: string): Medi
     listPositions: sql.prepare(
       'SELECT season,episode,position_seconds,duration_seconds FROM playback_positions WHERE profile_id=? AND content_id=?'
     ),
+    dismissContinue: sql.prepare(
+      `INSERT INTO continue_dismissed(profile_id,content_id,dismissed_at) VALUES(?,?,?)
+       ON CONFLICT(profile_id,content_id) DO UPDATE SET dismissed_at=excluded.dismissed_at`
+    ),
+    continueDismissals: sql.prepare(
+      'SELECT content_id,dismissed_at FROM continue_dismissed WHERE profile_id=?'
+    ),
     filmsInProgress: sql.prepare(
       `SELECT p.content_id,p.position_seconds,p.duration_seconds,p.updated_at
          FROM playback_positions p
@@ -2242,6 +2256,7 @@ export function createDatabase(filename: string, defaultProfileId: string): Medi
               'disliked',
               'playback_positions',
               'ratings',
+              'continue_dismissed',
               'lists'
             ]) {
               sql.prepare(`DELETE FROM ${table} WHERE profile_id=?`).run(id)
@@ -3043,6 +3058,29 @@ export function createDatabase(filename: string, defaultProfileId: string): Medi
         // Best-effort like the other bookmark reads: the row loses its
         // films, Home still paints.
         return []
+      }
+    },
+
+    dismissContinue(id, now = new Date()) {
+      try {
+        if (!id) return
+        durable(() => q.dismissContinue.run(currentProfileId, String(id), now.toISOString()))
+      } catch (error) {
+        return fail(error as Error)
+      }
+    },
+
+    continueDismissals() {
+      try {
+        const map = new Map<string, string>()
+        for (const row of q.continueDismissals.all(currentProfileId) as Row[]) {
+          map.set(String(row.content_id), String(row.dismissed_at))
+        }
+        return map
+      } catch {
+        // Best-effort like the bookmark reads: a dismissed title showing
+        // again is the worst of it.
+        return new Map()
       }
     },
 

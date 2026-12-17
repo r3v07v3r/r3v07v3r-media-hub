@@ -730,6 +730,9 @@ export function createApi(transport: ApiTransport) {
           transport.invoke(MEDIA_HUB_CHANNELS.trackingGetPosition, payload),
         savePosition: (payload: SavePositionPayload): Promise<{ ok: true }> =>
           transport.invoke(MEDIA_HUB_CHANNELS.trackingSavePosition, payload),
+        /** Remove from Continue Watching until the title is watched again. */
+        dismissContinue: (payload: { id: string }): Promise<{ ok: true }> =>
+          transport.invoke(MEDIA_HUB_CHANNELS.trackingDismissContinue, payload),
         /** Every resume bookmark stored for one title, in one call — what
          *  the detail page's episode grid draws its per-tile "N min left"
          *  slivers from. */
