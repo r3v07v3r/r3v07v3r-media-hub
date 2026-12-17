@@ -650,6 +650,30 @@ const expiringImageLinks: Migration = {
   }
 }
 
+/**
+ * Migration 9 — Continue Watching's Remove.
+ *
+ * The row now holds every show somebody has recently started, not only the
+ * ones on a list, so taking a row away can no longer mean taking the title
+ * off the list (a show that is not on one would come straight back). Remove
+ * records when it was pressed instead, and the row leaves the title out
+ * until an episode is watched after that (continueWatchingShown in core.ts).
+ *
+ * A table rather than a catalog_cache row for the reason the group ledger
+ * gives: it is something a person decided, and the cache is pruned by age.
+ */
+const continueDismissed: Migration = {
+  name: 'continue-dismissed',
+  apply(sql) {
+    sql.exec(`CREATE TABLE continue_dismissed(
+      profile_id TEXT NOT NULL,
+      content_id TEXT NOT NULL,
+      dismissed_at TEXT NOT NULL,
+      PRIMARY KEY(profile_id, content_id)
+    )`)
+  }
+}
+
 /** Ordered, and the order IS the version. Append only. */
 const MIGRATIONS: readonly Migration[] = [
   baseline,
@@ -660,7 +684,8 @@ const MIGRATIONS: readonly Migration[] = [
   titleSearchKey,
   animeGroupLedger,
   indexReleaseDate,
-  expiringImageLinks
+  expiringImageLinks,
+  continueDismissed
 ]
 
 /** How many migrations exist — a database at this version is fully current. */

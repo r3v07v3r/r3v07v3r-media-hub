@@ -75,7 +75,8 @@ import {
   showsToAnnounce,
   toastAfterPlanToggle,
   toggleApplies,
-  unplannedToast
+  unplannedToast,
+  QUICK_UNDO_MS
 } from '@renderer/lib/mediaHub/statusToasts'
 import { heldPageAfterRoute, type HeldChange } from '@renderer/lib/mediaHub/heldFeed'
 import {
@@ -285,6 +286,9 @@ interface AppStateValue {
    *  — see markContinueWatching's own implementation comment for why. */
   markContinueWatching: (id: string, watched: boolean, media?: MediaItem) => void
   removeContinueWatching: (id: string) => void
+  /** Started and not going to be finished: Not interested, so it stays out
+   *  of Continue Watching and recommendations. Raises a toast with Undo. */
+  dropContinueWatching: (media: MediaItem) => void
 
   // Watch-status reconciliation — see tracking.ts's own header comment.
   // Movies only, surfaced a few seconds after startup when the local and
@@ -1263,54 +1267,39 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           .catch(() => {})
         return
       }
-      // The title on the list this row is here for. Usually the row itself;
-      // for a show that is here because a later season of it is tracked on
-      // its own, that season (see ContinueWatchingEntry.trackedId).
-      const trackedId = entry.trackedId ?? id
-      // toggle() flips whatever the backend holds, so it is only ever sent
-      // for a title that is on the list. Sent for one that is not, Remove
-      // would ADD it — and push a plan-to-watch add for a show somebody is
-      // half way through.
-      if (!homeFeed.trackedIds.has(trackedId)) {
-        forgetContinueWatching(id)
-        return
-      }
-      // No dedicated "remove from continue watching" channel — untracking
-      // is what actually drops it from home:personalized's list.
+      // A show leaves the row until an episode of it is watched after now.
+      // Its list and history are left alone: the row holds started shows
+      // that are on no list too, so untracking (what Remove used to do)
+      // would not keep those out, and took a planned show off the plan.
       api.tracking
-        .toggle(mediaItemToTrackablePayload({ ...entry.media, id: trackedId }))
-        .then((result) => {
-          // Written straight to the snapshot rather than waiting for the
-          // refresh below, which throws during exactly the outage where
-          // this local write still succeeds. Without it the row came back
-          // on restart, and a second Remove toggled tracking the other way
-          // and re-added it.
+        .dismissContinue({ id })
+        .then(() => {
           forgetContinueWatching(id)
-          if (typeof result?.tracked === 'boolean') rememberTrackedId(trackedId, result.tracked)
           homeFeed.refresh()
-          // Remove took the title off the plan, so it gets the same "off
-          // your plan" toast as Remove from plan, and its Undo restores the
-          // row main held (restorePlan), which brings the row back here too.
-          // The plan set is updated first, or the Undo would find the title
-          // still planned and do nothing (toggleApplies).
-          if (result?.tracked === false) {
-            const removed = { ...entry.media, id: trackedId }
-            setMyList((prev) => {
-              if (!prev.has(trackedId)) return prev
-              const next = new Set(prev)
-              next.delete(trackedId)
-              return next
-            })
-            pushNotification(
-              unplannedToast(removed, activeProfileId, () =>
-                toggleMyListRef.current(removed, true, true)
-              )
-            )
-          }
         })
         .catch(() => {})
     },
-    [continueWatching, homeFeed, pushNotification, activeProfileId]
+    [continueWatching, homeFeed]
+  )
+
+  // Drop: started, and not going to be finished. Marked Not interested, which
+  // keeps it out of Continue Watching for good (not only until the next
+  // episode, as Remove does) and out of recommendations; undone from the
+  // toast or from My Stuff > Not for me.
+  const dropContinueWatching = useCallback(
+    (media: MediaItem) => {
+      setContinueWatching((prev) => prev.filter((c) => c.media.id !== media.id))
+      forgetContinueWatching(media.id)
+      toggleDisliked(media, true)
+      pushNotification({
+        tone: 'info',
+        message: `Dropped "${media.title}". It won't come back to Continue Watching or your recommendations.`,
+        profileId: activeProfileId,
+        durationMs: QUICK_UNDO_MS,
+        action: { label: 'Undo', run: () => toggleDisliked(media, false) }
+      })
+    },
+    [toggleDisliked, pushNotification, activeProfileId]
   )
 
   // A refused download is never routine — it's either something hostile
@@ -3694,6 +3683,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       continueWatching,
       markContinueWatching,
       removeContinueWatching,
+      dropContinueWatching,
       catalog: browseCatalog.items,
       catalogKindStates: browseCatalog.kindStates,
       refreshCatalog: browseCatalog.refresh,
@@ -3802,6 +3792,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       continueWatching,
       markContinueWatching,
       removeContinueWatching,
+      dropContinueWatching,
       browseCatalog.items,
       browseCatalog.kindStates,
       browseCatalog.refresh,

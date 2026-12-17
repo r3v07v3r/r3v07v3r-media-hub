@@ -25,6 +25,7 @@ import { pathToFileURL } from 'node:url'
 
 import {
   continueWatchingList,
+  continueWatchingShown,
   homeDetailWants,
   homeWatchedCounts,
   plannedList
@@ -278,6 +279,63 @@ check('a later season in progress asks for the SHOW, and is counted where its ro
     }),
     [],
     'in progress, so not plan to watch as well'
+  )
+})
+
+check('a show on no list, watched recently, is asked for; an old one and a film are not', () => {
+  const at = (id: string, type: MediaKind, watchedAt: string, season: number | null = 1) =>
+    ({ id, type, season, episode: season == null ? null : 1, watchedAt }) as HistoryEntry
+  const { wanted } = homeDetailWants({
+    tracked: [item('tt-listed', 'series')],
+    history: [
+      at('tt-listed', 'series', '2026-12-01T00:00:00Z'),
+      at('kitsu:9962', 'anime', '2026-12-17T11:00:00Z'),
+      at('tt-older', 'series', '2026-12-10T00:00:00Z'),
+      at('tt-long-ago', 'series', '2024-05-31T00:00:00Z'),
+      at('tt-film', 'movie', '2026-12-16T00:00:00Z', null)
+    ],
+    historyIdOf: sameId,
+    seasonOf,
+    startedSince: '2026-09-18T00:00:00Z'
+  })
+  assert.deepEqual(wanted, [
+    { type: 'series', id: 'tt-listed', countFor: 'tt-listed' },
+    // Newest first, and only for the row: no count is filed under them.
+    { type: 'anime', id: 'kitsu:9962', countFor: null },
+    { type: 'series', id: 'tt-older', countFor: null }
+  ])
+})
+
+check('without startedSince only listed shows are asked for, as before', () => {
+  const { wanted } = homeDetailWants({
+    tracked: [],
+    history: [play('tt-unlisted', 'series', 1, 1)],
+    historyIdOf: sameId,
+    seasonOf
+  })
+  assert.deepEqual(wanted, [])
+})
+
+check('Continue Watching leaves out dropped titles, and removed ones until watched again', () => {
+  const row = (id: string, lastWatchedAt: string, trackedId?: string) =>
+    ({ id, lastWatchedAt, ...(trackedId ? { trackedId } : {}) }) as never
+  const rows = [
+    row('dropped', '2026-12-17T10:00:00Z'),
+    row('show', '2026-12-17T10:00:00Z', 'dropped-season'),
+    row('removed', '2026-12-16T10:00:00Z'),
+    row('removed-then-watched', '2026-12-17T10:00:00Z'),
+    row('kept', '2026-12-15T10:00:00Z')
+  ]
+  const shown = continueWatchingShown(rows, {
+    disliked: new Set(['dropped', 'dropped-season']),
+    dismissed: new Map([
+      ['removed', '2026-12-16T12:00:00Z'],
+      ['removed-then-watched', '2026-12-16T12:00:00Z']
+    ])
+  })
+  assert.deepEqual(
+    shown.map((r: { id: string }) => r.id),
+    ['removed-then-watched', 'kept']
   )
 })
 
