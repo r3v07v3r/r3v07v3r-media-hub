@@ -757,27 +757,19 @@ check('the status actions hold the title, and leaving the page lets it go and re
   )
 })
 
-check(
-  "Continue Watching's Remove raises the off-your-plan toast, whose Undo restores the row",
-  () => {
-    const source = contextSource.replace(/\r\n/g, '\n')
-    const start = source.indexOf('const removeContinueWatching = useCallback(')
-    assert.ok(start >= 0, 'removeContinueWatching not found')
-    const body = source.slice(start, source.indexOf('\n  )\n', start))
-    // Only once the toggle answered that the title is off the plan.
-    assert.match(body, /if \(result\?\.tracked === false\) \{/)
-    // The plan set drops the title first, so the Undo's toggleApplies check
-    // sees it unplanned and goes ahead.
-    assert.match(body, /setMyList\(\(prev\) => \{[\s\S]*?next\.delete\(trackedId\)/)
-    // The Undo is the plan toggle's own (fromUndo, to true), which sends
-    // restorePlan rather than planning the title afresh.
-    assert.match(
-      body,
-      /unplannedToast\(removed, activeProfileId, \(\) =>\s*toggleMyListRef\.current\(removed, true, true\)/
-    )
-    assert.match(source, /fromUndo && to === true \? tracking\?\.restorePlan\(payload\)/)
-  }
-)
+check("Continue Watching's Remove hides the row and leaves the title's plan alone", () => {
+  const source = contextSource.replace(/\r\n/g, '\n')
+  const start = source.indexOf('const removeContinueWatching = useCallback(')
+  assert.ok(start >= 0, 'removeContinueWatching not found')
+  const body = source.slice(start, source.indexOf('\n  )\n', start))
+  // A show is dismissed until an episode is watched after now; a film's
+  // resume bookmark is cleared instead.
+  assert.match(body, /api\.tracking\s*\.dismissContinue\(\{ id \}\)/)
+  assert.match(body, /\.savePosition\(\{ id, positionSeconds: 0 \}\)/)
+  // Neither one untracks: a planned title stays planned, so there is no
+  // off-your-plan toast to raise.
+  assert.doesNotMatch(body, /toggleMyList|unplannedToast|setMyList/)
+})
 
 check('a profile switch asks for a catch-up, with the ten minutes counted per profile', () => {
   const hook = fs

@@ -1799,6 +1799,10 @@ export function homeDetailWants(input: {
   const trackedIds = new Set(input.tracked.map((item) => String(item.id)))
   const seasonCount = new Map<string, number>()
   const onBehalfOf = new Map<string, string>()
+  // show id -> the seasons of it a tracked later season already has a card
+  // for, under its own id. The recent-shows pass below must not bring the
+  // show back for those viewings: it would be a second tile for one season.
+  const ownCard = new Map<string, Set<number>>()
   for (const item of input.tracked) {
     const id = String(item.id)
     const showId = input.historyIdOf(item)
@@ -1816,7 +1820,13 @@ export function homeDetailWants(input: {
     // the show was grouped, or played from its own page): it has a detail
     // and a card of its own already, and the show's would be a second tile
     // for the same thing.
-    if (episodes.size === 0 || startedIds.has(id)) continue
+    if (startedIds.has(id)) {
+      const seasons = ownCard.get(showId) ?? new Set<number>()
+      seasons.add(season)
+      ownCard.set(showId, seasons)
+      continue
+    }
+    if (episodes.size === 0) continue
     want(item.type, showId, null)
     if (!trackedIds.has(showId) && !onBehalfOf.has(showId)) onBehalfOf.set(showId, id)
   }
@@ -1830,6 +1840,7 @@ export function homeDetailWants(input: {
       const at = Date.parse(entry.watchedAt ?? '')
       if (!Number.isFinite(at) || at < since) continue
       const id = String(entry.id)
+      if (ownCard.get(id)?.has(entry.season)) continue
       const seen = latest.get(id)
       if (!seen || at > seen.at) latest.set(id, { type: entry.type, at })
     }

@@ -17,7 +17,7 @@ import {
 } from '../src/shared/media-hub/expiringImageUrl'
 import { artworkFromNode } from '../src/main/media-hub/animeArtwork'
 import { normalizeKitsuAnime } from '../src/main/media-hub/core'
-import { migrate, SCHEMA_VERSION } from '../src/main/media-hub/migrations'
+import { migrate } from '../src/main/media-hub/migrations'
 
 let pass = 0
 function check(name: string, fn: () => void): void {
@@ -160,8 +160,11 @@ check('clears stored presigned links and keeps everything else', () => {
     )
     putCache.run('meta:v4:anime:kitsu:10879', json({ id: 'kitsu:10879', poster: LASTING }))
 
-    // Back to the version before this migration, then forward again.
-    sql.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`)
+    // Back to the version before this migration (8), then forward again.
+    // What later migrations added goes too, or they would run a second time
+    // over their own work.
+    sql.exec('DROP TABLE continue_dismissed')
+    sql.exec('PRAGMA user_version = 8')
     migrate(sql, 'p1')
 
     const index = sql.prepare('SELECT id, poster, background FROM catalog_index ORDER BY id').all()

@@ -401,6 +401,35 @@ check('a later season with rows of its own keeps its own card, and only that one
   assert.equal(onBehalfOf.size, 0)
 })
 
+check('a recent later season with rows of its own still gets one card, not two', () => {
+  // The same case as above, as the Home screen asks for it: recent viewings
+  // of shows on no list are wanted too. The show is on no list, but the
+  // viewings under it are of the tracked season that already has its card.
+  const { wanted, onBehalfOf } = homeDetailWants({
+    tracked: [item('kitsu:2', 'anime')],
+    history: [play('kitsu:2', 'anime', 1, 1), play('kitsu:1', 'anime', 2, 2)],
+    historyIdOf: showOf,
+    seasonOf,
+    startedSince: '2026-09-18T00:00:00Z'
+  })
+  assert.deepEqual(wanted, [{ type: 'anime', id: 'kitsu:2', countFor: 'kitsu:2' }])
+  assert.equal(onBehalfOf.size, 0)
+})
+
+check('the show still comes back for a recent season that has no card of its own', () => {
+  const { wanted } = homeDetailWants({
+    tracked: [item('kitsu:2', 'anime')],
+    history: [play('kitsu:2', 'anime', 1, 1), play('kitsu:1', 'anime', 1, 3)],
+    historyIdOf: showOf,
+    seasonOf,
+    startedSince: '2026-09-18T00:00:00Z'
+  })
+  assert.deepEqual(wanted, [
+    { type: 'anime', id: 'kitsu:2', countFor: 'kitsu:2' },
+    { type: 'anime', id: 'kitsu:1', countFor: null }
+  ])
+})
+
 // ---------------------------------------------------------------------------
 // The counts plannedList reads (homeWatchedCounts).
 
