@@ -13,6 +13,7 @@ import { sendToPlayerOverlay } from './media-hub/playerWindow'
 import { toggleMainWindowFullscreen } from './media-hub/windowFullscreen'
 import { MEDIA_HUB_CHANNELS } from '../shared/media-hub/ipc-channels'
 import { installCrashCapture } from './media-hub/feedback/crashCapture'
+import { installPermissionHandler, isOwnRendererUrl } from './media-hub/permissions'
 
 // Fixed 1920x1080 design canvas (spec section 1) — the composition is built
 // pixel-for-pixel at this resolution first; responsive scaling is a later
@@ -24,18 +25,6 @@ const DESIGN_HEIGHT = 1080
 // registration) — see appProtocol.ts for why production loads over this
 // custom scheme instead of file://.
 registerAppSchemeAsPrivileged()
-
-function isOwnRendererUrl(value: string): boolean {
-  try {
-    const url = new URL(value)
-    if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-      return url.origin === new URL(process.env['ELECTRON_RENDERER_URL']).origin
-    }
-    return url.protocol === `${APP_SCHEME}:` && url.hostname === 'index.html'
-  } catch {
-    return false
-  }
-}
 
 function createWindow(): void {
   // Create the browser window.
@@ -97,12 +86,9 @@ function createWindow(): void {
     if (!isOwnRendererUrl(url)) event.preventDefault()
   })
 
-  // Deny every permission request (camera/mic/notifications/etc.) by
-  // default — ported from the original media-hub app; nothing this
-  // dashboard does needs any of these.
-  mainWindow.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) =>
-    callback(false)
-  )
+  // Deny every permission request except the app page's own Element
+  // fullscreen (the trailer) — see permissions.ts.
+  installPermissionHandler(mainWindow.webContents.session)
 
   // Trailer playback (CatalogItem.trailers) embeds YouTube — YouTube
   // requires a youtube-nocookie.com Referer on these hosts or embedded

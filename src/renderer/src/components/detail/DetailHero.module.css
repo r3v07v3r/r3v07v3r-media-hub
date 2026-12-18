@@ -56,6 +56,28 @@
   min-height: clamp(460px, 66vh, 720px);
 }
 
+/* The hero is the fullscreen element (see DetailHero.tsx), so in
+   fullscreen it is the whole screen: square corners, black behind the
+   letterbox, and nothing but the picture and its control bar — the title
+   stack, the edge mask and the scrims are banner furniture, not wanted
+   over a fullscreen trailer even while it is paused. */
+.heroTrailerFullscreen {
+  border-radius: 0;
+  background: #000;
+}
+.heroTrailerFullscreen .artLayer {
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+.heroTrailerFullscreen .artScrimLeft,
+.heroTrailerFullscreen .artScrimBottom,
+.heroTrailerFullscreen .content {
+  display: none;
+}
+.heroTrailerFullscreen .trailerControls {
+  bottom: 28px;
+}
+
 .artLayer {
   position: absolute;
   inset: 0;
