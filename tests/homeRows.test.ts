@@ -416,6 +416,22 @@ check('a recent later season with rows of its own still gets one card, not two',
   assert.equal(onBehalfOf.size, 0)
 })
 
+check('a later season with only a special of its own leaves the show its card', () => {
+  // The special gives the season's own detail nothing to count, so it makes
+  // no card, and the recent viewings under the show are the only way in.
+  const { wanted } = homeDetailWants({
+    tracked: [item('kitsu:2', 'anime')],
+    history: [play('kitsu:2', 'anime', 0, 1), play('kitsu:1', 'anime', 2, 2)],
+    historyIdOf: showOf,
+    seasonOf,
+    startedSince: '2026-09-18T00:00:00Z'
+  })
+  assert.deepEqual(wanted, [
+    { type: 'anime', id: 'kitsu:2', countFor: 'kitsu:2' },
+    { type: 'anime', id: 'kitsu:1', countFor: null }
+  ])
+})
+
 check('the show still comes back for a recent season that has no card of its own', () => {
   const { wanted } = homeDetailWants({
     tracked: [item('kitsu:2', 'anime')],
