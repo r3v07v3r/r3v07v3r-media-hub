@@ -47,6 +47,7 @@ import type {
   StreamResolveResult,
   WatchStatusDiscrepancy
 } from '@shared/media-hub/types'
+import type { TitleLink } from '@shared/media-hub/titleLink'
 import type { ChangedEpisode, ProviderShortfall, TitleStatus } from '@shared/media-hub/types'
 import {
   mediaItemToTrackablePayload,
@@ -123,10 +124,13 @@ import type { PlannedServiceId } from '@shared/media-hub/types'
  *  through — always survive. */
 const MAX_TRAIL = 20
 
+/** As much of a title as opening its page needs. */
+type TitleRef = Pick<MediaItem, 'id' | 'mediaKind' | 'mediaType'>
+
 /** movie/series/anime -> the route each one's detail page lives at — the
  *  same plural/singular forms App.tsx's own /movies, /series, /anime
  *  category routes already use. */
-function mediaKindToDetailPath(media: MediaItem): string {
+function mediaKindToDetailPath(media: TitleRef): string {
   // Same fallback every other `kind` derivation in the renderer uses:
   // mediaKind is real backend data (undefined for some mock items), and
   // MediaType has no 'anime' member at all (see adapters.ts's toMediaType)
@@ -489,7 +493,7 @@ interface AppStateValue {
   /** `originLabelOverride`: only needed when opening a title from within
    *  another detail page — see the implementation's own comment. `season`
    *  opens a series on that season's tab (a collection's season stop). */
-  openDetail: (media: MediaItem, originLabelOverride?: string, season?: number) => void
+  openDetail: (media: TitleRef, originLabelOverride?: string, season?: number) => void
   /** Opens what else this catalog has of one person's — see routes/PersonPage.
    *  A drill-down from a title page, not a nav destination. */
   openPerson: (name: string) => void
@@ -2017,7 +2021,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const openDetail = useCallback(
-    (media: MediaItem, originLabelOverride?: string, season?: number) => {
+    (media: TitleRef, originLabelOverride?: string, season?: number) => {
       const { location, navigate, categorySearch, activeMood } = navigationRef.current
       const route = `${location.pathname}${location.search}`
       const label =
@@ -2900,6 +2904,39 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       openControlCentre(section, typeof place.anchor === 'string' ? place.anchor : undefined)
     })
   }, [openControlCentre])
+
+  // A link from outside the app (main/titleLinks.ts). Main has already brought
+  // the window forward. While something plays or is loading, that is all that
+  // happens: the page would change unseen under the film, and a link is never
+  // a reason to stop one. Anything else on top closes, so the title is what
+  // the click shows.
+  const busyWithPlaybackRef = useRef(false)
+  useEffect(() => {
+    busyWithPlaybackRef.current = Boolean(playbackMedia || resolvingMedia)
+  }, [playbackMedia, resolvingMedia])
+  useEffect(() => {
+    const api = window.api?.mediaHub?.window
+    if (!api?.onOpenTitle) return
+    const open = (link: TitleLink | null): void => {
+      if (!link || busyWithPlaybackRef.current) return
+      closeAssistantRef.current()
+      setPartyPanelOpen(false)
+      setControlCentreOpen(false)
+      openDetail(
+        {
+          id: link.id,
+          mediaKind: link.kind,
+          mediaType: link.kind === 'movie' ? 'movie' : 'series'
+        },
+        undefined,
+        link.season
+      )
+    }
+    // Listening first: main starts pushing the moment the waiting link is taken.
+    const stop = api.onOpenTitle(open)
+    api.takeOpenTitle().then(open, () => {})
+    return stop
+  }, [openDetail])
 
   // Held in refs, not dependencies: refreshWatchStatus's identity changes
   // whenever the home feed or watched-ids query refreshes, and re-subscribing

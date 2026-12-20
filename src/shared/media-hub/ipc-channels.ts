@@ -410,6 +410,9 @@ export const MEDIA_HUB_CHANNELS = {
   // The player overlay asks for the control centre in the main window (a setup
   // button); main focuses that window and pushes the same channel to it.
   uiOpenControlCentre: 'mediahub:ui:open-control-centre', // invoke + push event
+  // A link from outside the app (main/titleLinks.ts): the invoke collects one that
+  // arrived before the renderer did, the push delivers every later one.
+  uiOpenTitle: 'mediahub:ui:open-title', // invoke + push event
 
   // Downloads
   downloadBlocked: 'mediahub:download:blocked', // push event — a file was refused
