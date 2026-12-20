@@ -122,6 +122,7 @@ import type {
   ViewingStats,
   WatchStatusDiscrepancy
 } from '../shared/media-hub/types'
+import type { TitleLink } from '../shared/media-hub/titleLink'
 import type { OllamaTitleRef } from '../shared/media-hub/ollama'
 import type { Anime4kSettings, Anime4kStatus } from '../shared/media-hub/anime4k'
 import type {
@@ -1181,7 +1182,13 @@ export function createApi(transport: ApiTransport) {
           subscribe<{ section: string; anchor?: string }>(
             MEDIA_HUB_CHANNELS.uiOpenControlCentre,
             onEvent
-          )
+          ),
+        /** The title the app was started with a link to, once; null if none. */
+        takeOpenTitle: (): Promise<TitleLink | null> =>
+          transport.invoke(MEDIA_HUB_CHANNELS.uiOpenTitle),
+        /** A link opened while the app is running. */
+        onOpenTitle: (onEvent: (link: TitleLink) => void): (() => void) =>
+          subscribe<TitleLink>(MEDIA_HUB_CHANNELS.uiOpenTitle, onEvent)
       },
 
       profiles: {
