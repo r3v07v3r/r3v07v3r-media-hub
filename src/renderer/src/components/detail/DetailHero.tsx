@@ -167,7 +167,7 @@ export function DetailHero({
   // fullscreen), so the iframe and this control bar come along without
   // being moved in the DOM — reparenting an iframe reloads it and would
   // restart the trailer. The iframe already fills the hero, so in
-  // fullscreen it fills the screen. Escape leaves it natively; closing the
+  // fullscreen it fills the screen. Escape leaves it (MediaDetailPage's key handler); closing the
   // trailer leaves it too, so the detail page is never left stretched over
   // the screen with nothing playing.
   const heroRef = useRef<HTMLElement>(null)
@@ -260,7 +260,9 @@ export function DetailHero({
       ref={heroRef}
       className={`${styles.hero} ${!config.isEpisodic ? styles.heroMovie : ''} ${
         trailerActive ? styles.heroTrailerOpen : ''
-      } ${trailerFullscreen ? styles.heroTrailerFullscreen : ''}`}
+      } ${trailerFullscreen ? styles.heroTrailerFullscreen : ''} ${
+        trailerFullscreen && trailerControlsHidden ? styles.heroTrailerIdle : ''
+      }`}
       aria-label={`${media.title} details`}
       onMouseMove={trailerActive ? revealTrailerControls : undefined}
     >
@@ -304,7 +306,11 @@ export function DetailHero({
           className={`${styles.trailerControls} ${
             trailerControlsHidden ? styles.trailerControlsHidden : ''
           }`}
-          onFocus={() => setTrailerBarFocused(true)}
+          onFocus={(event) => {
+            // Keyboard focus only: a mouse click focuses the button too, and
+            // would otherwise hold the bar over the picture for good.
+            if (event.target.matches(':focus-visible')) setTrailerBarFocused(true)
+          }}
           onBlur={(event) => {
             // Focus hopping between this bar's own buttons is not leaving.
             if (event.currentTarget.contains(event.relatedTarget as Node | null)) return

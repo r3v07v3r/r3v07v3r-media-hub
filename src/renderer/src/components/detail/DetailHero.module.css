@@ -69,13 +69,36 @@
   mask-image: none;
   -webkit-mask-image: none;
 }
-.heroTrailerFullscreen .artScrimLeft,
-.heroTrailerFullscreen .artScrimBottom,
 .heroTrailerFullscreen .content {
   display: none;
 }
+/* Cleared, not removed: the scrims lie over the iframe, and an iframe keeps
+   mouse movement to itself. Without them the mouse could never bring the
+   idle control bar back. */
+.heroTrailerFullscreen .artScrimLeft,
+.heroTrailerFullscreen .artScrimBottom {
+  background: none;
+}
+.heroTrailerIdle {
+  cursor: none;
+}
+/* Sized for a whole screen rather than a banner. */
 .heroTrailerFullscreen .trailerControls {
   bottom: 28px;
+}
+.heroTrailerFullscreen .trailerPlayPause,
+.heroTrailerFullscreen .trailerClose {
+  width: 44px;
+  height: 44px;
+}
+.heroTrailerFullscreen .trailerPlayPause svg,
+.heroTrailerFullscreen .trailerClose svg {
+  width: 22px;
+  height: 22px;
+}
+.heroTrailerFullscreen .trailerTime {
+  font-size: 16px;
+  min-width: 46px;
 }
 
 .artLayer {
