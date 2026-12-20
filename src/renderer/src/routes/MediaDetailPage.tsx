@@ -563,7 +563,16 @@ export function MediaDetailPage({ kind }: { kind: MediaKind }) {
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') handleBack()
+      if (e.key !== 'Escape') return
+      // A fullscreen trailer (DetailHero): Escape leaves fullscreen and
+      // nothing more. The page still receives the key, so without this it
+      // also went back and took the trailer with it.
+      if (document.fullscreenElement) {
+        e.preventDefault()
+        void document.exitFullscreen().catch(() => undefined)
+        return
+      }
+      handleBack()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)

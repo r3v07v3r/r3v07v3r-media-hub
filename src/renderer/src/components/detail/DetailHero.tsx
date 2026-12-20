@@ -162,6 +162,72 @@ export function DetailHero({
   }, [trailerActive, revealTrailerControls])
   const trailerControlsHidden = contentFaded && trailerIdle && !trailerBarFocused
 
+  // Fullscreen for the trailer: the hero section itself goes fullscreen
+  // (Element fullscreen, which Electron backs by making the window
+  // fullscreen), so the iframe and this control bar come along without
+  // being moved in the DOM — reparenting an iframe reloads it and would
+  // restart the trailer. The iframe already fills the hero, so in
+  // fullscreen it fills the screen. Escape leaves it (MediaDetailPage's key handler); closing the
+  // trailer leaves it too, so the detail page is never left stretched over
+  // the screen with nothing playing.
+  const heroRef = useRef<HTMLElement>(null)
+  const [trailerFullscreen, setTrailerFullscreen] = useState(false)
+  useEffect(() => {
+    const sync = (): void => {
+      setTrailerFullscreen(!!heroRef.current && document.fullscreenElement === heroRef.current)
+    }
+    document.addEventListener('fullscreenchange', sync)
+    return () => document.removeEventListener('fullscreenchange', sync)
+  }, [])
+  const toggleTrailerFullscreen = useCallback(() => {
+    const hero = heroRef.current
+    if (!hero) return
+    if (document.fullscreenElement === hero) {
+      void document.exitFullscreen().catch(() => undefined)
+    } else {
+      void hero.requestFullscreen().catch(() => undefined)
+    }
+  }, [])
+  useEffect(() => {
+    if (trailerActive) return
+    if (heroRef.current && document.fullscreenElement === heroRef.current) {
+      void document.exitFullscreen().catch(() => undefined)
+    }
+  }, [trailerActive])
+  // Leaving the page mid-trailer must not strand the window in fullscreen.
+  useEffect(() => {
+    const hero = heroRef.current
+    return () => {
+      if (hero && document.fullscreenElement === hero) {
+        void document.exitFullscreen().catch(() => undefined)
+      }
+    }
+  }, [])
+  // F toggles it, as F does in the movie player. Not while typing in a
+  // field (the top bar's search), and not with a modifier held.
+  useEffect(() => {
+    if (!trailerActive) return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'f' && event.key !== 'F') return
+      if (event.ctrlKey || event.metaKey || event.altKey || event.repeat) return
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.isContentEditable ||
+          target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT') &&
+        !(target instanceof HTMLInputElement && target.type === 'range')
+      ) {
+        return
+      }
+      event.preventDefault()
+      toggleTrailerFullscreen()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [trailerActive, toggleTrailerFullscreen])
+
   const playLabel = useMemo(() => {
     if (unreleased) {
       const formatted = formatReleaseDate(unreleased.date)
@@ -191,8 +257,11 @@ export function DetailHero({
 
   return (
     <section
+      ref={heroRef}
       className={`${styles.hero} ${!config.isEpisodic ? styles.heroMovie : ''} ${
         trailerActive ? styles.heroTrailerOpen : ''
+      } ${trailerFullscreen ? styles.heroTrailerFullscreen : ''} ${
+        trailerFullscreen && trailerControlsHidden ? styles.heroTrailerIdle : ''
       }`}
       aria-label={`${media.title} details`}
       onMouseMove={trailerActive ? revealTrailerControls : undefined}
@@ -237,7 +306,11 @@ export function DetailHero({
           className={`${styles.trailerControls} ${
             trailerControlsHidden ? styles.trailerControlsHidden : ''
           }`}
-          onFocus={() => setTrailerBarFocused(true)}
+          onFocus={(event) => {
+            // Keyboard focus only: a mouse click focuses the button too, and
+            // would otherwise hold the bar over the picture for good.
+            if (event.target.matches(':focus-visible')) setTrailerBarFocused(true)
+          }}
           onBlur={(event) => {
             // Focus hopping between this bar's own buttons is not leaving.
             if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
@@ -281,6 +354,18 @@ export function DetailHero({
               bar is never faded (only .content is), so it's the one place
               a close action is guaranteed reachable regardless of
               play/pause state. */}
+          <button
+            type="button"
+            className={styles.trailerClose}
+            onClick={() => {
+              revealTrailerControls()
+              toggleTrailerFullscreen()
+            }}
+            aria-label={trailerFullscreen ? 'Exit fullscreen' : 'Fullscreen trailer'}
+            title={trailerFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
+          >
+            <Icon name={trailerFullscreen ? 'shrink' : 'expand'} size={13} />
+          </button>
           <button
             type="button"
             className={styles.trailerClose}
