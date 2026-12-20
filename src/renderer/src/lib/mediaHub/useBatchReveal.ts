@@ -31,10 +31,9 @@ import { listChange } from './listChange'
 export function useBatchReveal(
   items: MediaItem[],
   viewKey: string,
-  batchSize: number,
-  initialCount?: number
+  batchSize: number
 ): [number, Dispatch<SetStateAction<number>>] {
-  const [visibleCount, setVisibleCount] = useState(initialCount ?? batchSize)
+  const [visibleCount, setVisibleCount] = useState(batchSize)
   const [itemsForReset, setItemsForReset] = useState(items)
   const [viewKeyForReset, setViewKeyForReset] = useState(viewKey)
 

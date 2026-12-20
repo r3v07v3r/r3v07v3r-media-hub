@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useLocation, useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router-dom'
 import { useAppState } from '@renderer/context/AppStateContext'
 import { useOverlayActions } from '@renderer/context/OverlayContext'
 import { Icon } from '@renderer/components/icons/Icon'
@@ -29,7 +29,7 @@ import {
 import type { CatalogFacets, CatalogItem, DeepScanEvent, MediaKind } from '@shared/media-hub/types'
 import { episodeToStart, episodeWatchKey } from '@shared/media-hub/nextEpisode'
 import { ANIME_CONFIG, type CategoryConfig } from '@renderer/lib/mediaHub/categoryConfig'
-import { useRestoreBrowsingOrigin } from '@renderer/lib/mediaHub/useRestoreBrowsingOrigin'
+import { useRememberedState } from '@renderer/hooks/useRememberedState'
 import { useBatchReveal } from '@renderer/lib/mediaHub/useBatchReveal'
 import { titleUnreleased } from '@renderer/lib/mediaHub/releaseDate'
 import { CategoryFilterBar } from './CategoryFilterBar'
@@ -191,7 +191,7 @@ function LibraryShelf({
       {isCollapsed ? null : items.length === 0 ? (
         <EmptyShelf message={emptyMessage} icon={icon} />
       ) : (
-        <ul className={styles.shelfScroller} ref={scroller}>
+        <ul className={styles.shelfScroller} ref={scroller} data-rail-id={`library:${title}`}>
           {items.map((media) => (
             <LibraryTile
               key={media.id}
@@ -353,7 +353,6 @@ function EverythingSection({
   onSelect,
   onOpen,
   emptyMessage,
-  initialVisibleCount,
   viewKey,
   backend
 }: ShelfProps & {
@@ -369,13 +368,6 @@ function EverythingSection({
     loading: boolean
     onLoadMore: () => void
   }
-  /** Seeds the initial reveal batch above EVERYTHING_BATCH — used when
-   *  restoring a browsing position (see useRestoreBrowsingOrigin) whose
-   *  focused tile was further down the list than one batch would
-   *  normally render, so it's actually present in the DOM for the
-   *  restore step to find and scroll to. Only matters on this
-   *  component's first mount (a plain useState initializer). */
-  initialVisibleCount?: number
   /** Identifies the current browse view (filters + sort + search state —
    *  see LibraryPage's own `viewKey`) — the reveal count resets to
    *  EVERYTHING_BATCH only when THIS changes, not on every `items`
@@ -385,24 +377,7 @@ function EverythingSection({
    *  hide-watched dropping a title) within the same view. */
   viewKey: string
 }) {
-  const [visibleCount, setVisibleCount] = useBatchReveal(
-    items,
-    viewKey,
-    EVERYTHING_BATCH,
-    initialVisibleCount
-  )
-  // A restore depth that arrives after mount. The seed above is read once,
-  // which is enough when the grid's items are there on the first render; the
-  // Planned grid's are not — its list is read by id after the page mounts,
-  // and the arriving list resets the batch. Raised during render, so the
-  // tile is mounted in the same commit that lets the restore scroll to it.
-  const [seenInitialCount, setSeenInitialCount] = useState(initialVisibleCount)
-  if (seenInitialCount !== initialVisibleCount) {
-    setSeenInitialCount(initialVisibleCount)
-    if (initialVisibleCount != null && initialVisibleCount > visibleCount) {
-      setVisibleCount(initialVisibleCount)
-    }
-  }
+  const [visibleCount, setVisibleCount] = useBatchReveal(items, viewKey, EVERYTHING_BATCH)
   const itemsLengthRef = useRef(items.length)
   useEffect(() => {
     itemsLengthRef.current = items.length
@@ -936,16 +911,19 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
     clearCategorySearch,
     mediaHubSettings,
     openDetail,
-    pendingRestore,
     dislikedIds,
     myList
   } = useAppState()
   const [searchParams, setSearchParams] = useSearchParams()
-  const location = useLocation()
   const [heroIndex, setHeroIndex] = useState(0)
   // The item itself, not only its id, so the panel can keep showing it once
   // it has left every shelf — see librarySelection.ts.
-  const [selection, setSelection] = useState<MediaItem | null>(null)
+  // Kept past the page itself: opening the title and coming back finds the
+  // panel still on it.
+  const [selection, setSelection] = useRememberedState<MediaItem | null>(
+    `library:${config.kind}:selection`,
+    null
+  )
 
   const paramsString = searchParams.toString()
   const hideDefaults: HideStateDefaults = useMemo(
@@ -981,7 +959,10 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
   // it moves the panel on. Stamped during render below, as AppStateContext
   // resets its review state, so no frame shows a stale stamp.
   const queryKey = libraryMembershipKey(filters, searchActive ? categorySearch.query.trim() : '')
-  const [selectedUnder, setSelectedUnder] = useState({ selection, query: queryKey })
+  const [selectedUnder, setSelectedUnder] = useRememberedState(`library:${config.kind}:stamp`, {
+    selection,
+    query: queryKey
+  })
   // STAGE 3: the browse grid pages from the index (catalog:query) — SQL
   // filters, SQL sort, exact totals — instead of filtering the loaded
   // array. The array (`library`) remains only for the curated rails and
@@ -1266,84 +1247,6 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
       ).slice(0, 18),
     [animeRecommendations, recommendations, recommendationsByKind, config.kind]
   )
-  // Seeds EverythingSection's reveal batch past wherever the previously-
-  // focused tile falls, rounded up to a clean batch boundary, so a
-  // contextual back navigation (see useRestoreBrowsingOrigin below) finds
-  // that tile already mounted instead of it sitting past the default
-  // first-24 cutoff.
-  //
-  // Reads `pendingRestore` — what a Back press just stepped out of — not
-  // the trail's top, which is where the NEXT Back would go. Since Back now
-  // pops as it navigates (the back trail is a stack, so a chain of titles
-  // opened from one another unwinds a step per press), the entry being
-  // restored is no longer on the trail by the time this page mounts.
-  //
-  // Gated on the origin's own route matching where we actually are, same
-  // as useRestoreBrowsingOrigin's own check below — without it, a title
-  // opened from Home/Search and then left via a DIFFERENT navigation
-  // (the sidebar, not contextual Back) leaves a stale BrowsingOrigin
-  // whose focusedItemId can still coincidentally match a catalog id here
-  // (Home's items and this library's are the same underlying catalog),
-  // seeding an arbitrarily deep reveal batch for a restore that
-  // useRestoreBrowsingOrigin correctly never runs.
-  const restoreVisibleCount = useMemo(() => {
-    // Search and Planned are array-backed: every tile is already in
-    // browseItems, only not yet revealed. The index grid pages instead.
-    if (!searchActive && !filters.planned) return undefined
-    if (!pendingRestore?.focusedItemId) return undefined
-    if (`${location.pathname}${location.search}` !== pendingRestore.route) return undefined
-    const idx = browseItems.findIndex((item) => item.id === pendingRestore.focusedItemId)
-    return idx >= 0 ? Math.ceil((idx + 1) / EVERYTHING_BATCH) * EVERYTHING_BATCH : undefined
-  }, [
-    searchActive,
-    filters.planned,
-    pendingRestore,
-    browseItems,
-    location.pathname,
-    location.search
-  ])
-  // Backend-mode counterpart of restoreVisibleCount: a Back-restored
-  // position may sit pages past the first sixty, so the hook pages
-  // forward (bounded) until the focused tile exists for
-  // useRestoreBrowsingOrigin to scroll to. Same route gate as above —
-  // a stale origin from another surface must not trigger a crawl here.
-  const ensureItem = browse.ensureItem
-  // `restoreEnsured` gates useRestoreBrowsingOrigin below: the restore
-  // must not consume its one-shot origin while the target tile is still
-  // pages away. On mount the browse hook is loading (its appendPage
-  // refuses to run), so this waits for page zero — browse.loading is a
-  // dependency — then pages forward, and only THEN reports ready. A
-  // target ensureItem cannot find (stale id, cap reached) still reports
-  // ready: a best-effort scroll beats an origin that is never consumed.
-  // Keyed by origin-object identity, the same guard shape the restore
-  // hook itself uses — state only records WHICH origin finished ensuring
-  // (written from the promise, never synchronously in the effect);
-  // readiness is derived.
-  const [ensuredFor, setEnsuredFor] = useState<unknown>(null)
-  const browseLoading = browse.loading
-  const restorePendingHere =
-    !searchActive &&
-    Boolean(pendingRestore?.focusedItemId) &&
-    `${location.pathname}${location.search}` === pendingRestore?.route
-  // The Planned grid has no pages to walk: the whole list arrives in one
-  // read, and restoreVisibleCount reveals down to the tile once it has.
-  // Its restore waits for that read instead of the index's ensureItem.
-  // A refused read is settled too: useCatalogByIds keeps `loading` up after
-  // a rejection on purpose, and only `failed` says nothing is in flight.
-  const plannedSettled = !planned.loading || planned.failed
-  const restoreEnsured =
-    !restorePendingHere || (filters.planned ? plannedSettled : ensuredFor === pendingRestore)
-  useEffect(() => {
-    if (filters.planned) return
-    if (!restorePendingHere || browseLoading || !pendingRestore?.focusedItemId) return
-    let cancelled = false
-    void ensureItem(pendingRestore.focusedItemId).finally(() => {
-      if (!cancelled) setEnsuredFor(pendingRestore)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [filters.planned, restorePendingHere, browseLoading, pendingRestore, ensureItem])
   // What the page shows, for the side panel's hold: the grid and the shelves
   // drawn beside it, Popular included, since a title picked there and still
   // there after a filter change is still on the page. A search draws only
@@ -1395,8 +1298,6 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
   const inListCount = planned.loading
     ? library.filter((item) => item.inMyList).length
     : plannedOfKind.length
-
-  useRestoreBrowsingOrigin(restoreEnsured)
 
   return (
     <div className={styles.page}>
@@ -1668,7 +1569,6 @@ export function LibraryPage({ config }: { config: CategoryConfig }) {
           selectedId={selected?.id ?? null}
           onSelect={setSelection}
           onOpen={openDetail}
-          initialVisibleCount={restoreVisibleCount}
           viewKey={viewKey}
           backend={
             searchActive || filters.planned || arrayFallback

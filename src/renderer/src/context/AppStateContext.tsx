@@ -108,7 +108,6 @@ import {
 } from '@renderer/lib/mediaHub/assistantSearch'
 import { buildMediaId } from '@renderer/lib/mediaHub/streamId'
 import {
-  captureBrowsingOrigin,
   deriveBrowsingLabel,
   isDetailRoute,
   type BrowsingOrigin
@@ -476,14 +475,12 @@ interface AppStateValue {
 
   // "Opening a title" navigates to its real detail page (/movies/:id,
   // /series/:id, /anime/:id) rather than opening a modal over the current
-  // page — openDetail captures a BrowsingOrigin snapshot of wherever it
-  // was called from (current route+filters, scroll position, focused
-  // card, any visible rail's scroll position) before navigating, so the
-  // detail page's contextual back control can return to exactly that
-  // spot. See lib/mediaHub/browsingContext.ts and
-  // lib/mediaHub/useRestoreBrowsingOrigin.ts (the page-side half of this).
+  // page — openDetail records the BrowsingOrigin it was called from (route
+  // with its filters, and a label) before navigating, for the detail page's
+  // contextual back control. Where on that page the person was is kept
+  // separately, for every page: lib/mediaHub/pagePosition.ts.
   //
-  // Those snapshots form a TRAIL, not a single slot, because a title page
+  // Those origins form a TRAIL, not a single slot, because a title page
   // can open another title page (Rest of the series, Similar, Story) — so
   // "where Back goes" is a stack that unwinds one step per press, and
   // popBrowsingOrigin is how a page takes that step.
@@ -499,12 +496,8 @@ interface AppStateValue {
   openPerson: (name: string) => void
   /** Steps one level back out, returning where to navigate to (null when
    *  there is nowhere left, so the caller can fall back to its category
-   *  page). Also parks that entry as `pendingRestore` for the destination. */
+   *  page). */
   popBrowsingOrigin: () => BrowsingOrigin | null
-  /** What the last Back press stepped out of, for the page it landed on to
-   *  restore its scroll/rail/focus from. Consumed once, then cleared. */
-  pendingRestore: BrowsingOrigin | null
-  clearPendingRestore: () => void
 
   // Resolving a stream (stream:resolve, "searching" for a cached source)
   // and starting it (play:stream, "buffering" — opening a StreamCache
@@ -732,14 +725,6 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   // again navigated to the page already on screen. The trail was one deep
   // and the way out of a franchise was a loop.
   const [browsingTrail, setBrowsingTrail] = useState<BrowsingOrigin[]>([])
-  // The entry a Back press just consumed, handed to the destination page
-  // so it can restore scroll/rail/focus. Separate from the trail because
-  // the trail is "where Back goes next" while this is "what just
-  // happened" — and because it is only ever written by an actual Back,
-  // never by openDetail, which is what keeps a page from matching an
-  // origin captured for itself (see useRestoreBrowsingOrigin's own note
-  // on the self-consumption bug that shape used to cause).
-  const [pendingRestore, setPendingRestore] = useState<BrowsingOrigin | null>(null)
   const browsingOrigin = browsingTrail.length > 0 ? browsingTrail[browsingTrail.length - 1] : null
   // Titles the person has already agreed to watch below their quality
   // ceiling. Session-scoped and deliberately not persisted: it exists so a
@@ -1986,10 +1971,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   // continue-watching row, context menu — already just calls
   // openDetail(media) with no extra args) rather than threading capture
   // logic through each of them individually: this one place can read
-  // "where are we right now" (location, active category search/mood) and
-  // "what's on screen right now" (focused card, rail scroll positions,
-  // via captureBrowsingOrigin's own DOM inspection) without every caller
-  // needing to know or supply any of it.
+  // "where are we right now" (location, active category search/mood)
+  // without every caller needing to know or supply any of it.
   //
   // `originLabelOverride` is the one exception: when a detail page opens
   // ANOTHER title (the Similar Content panel), the current location is
@@ -2032,7 +2015,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           categorySearch,
           activeMood
         })
-      const captured = captureBrowsingOrigin(route, label)
+      const captured: BrowsingOrigin = { route, label }
       setBrowsingTrail((trail) =>
         // Opening a title from ANOTHER title extends the chain already in
         // progress; opening one from a grid, Home or search starts a fresh
@@ -2041,8 +2024,6 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         // by the nav rail instead of the back button.
         (isDetailRoute(location.pathname) ? [...trail, captured] : [captured]).slice(-MAX_TRAIL)
       )
-      // A new drill-down invalidates any restore the last Back left pending.
-      setPendingRestore(null)
       closeContextMenu()
       // The same navigation state a later-season anime link leaves behind,
       // which the detail page already reads (MediaDetailPage's openedSeason).
@@ -2053,26 +2034,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   /**
    * Takes one step back out: pops the trail and returns the entry that was
-   * on top, having also parked it as `pendingRestore` for the page about to
-   * mount. Null when the trail is empty — the caller (a detail page opened
+   * on top. Null when the trail is empty — the caller (a detail page opened
    * by deep link, or one whose chain has been fully unwound) falls back to
    * its own category route.
-   *
-   * The pop and the navigate are deliberately one action. Leaving the entry
-   * on the trail until the destination "used" it worked for a browse page,
-   * which remounts and consumes it, but not for a destination that is
-   * itself a detail page: /movies/:id does not remount when only the id
-   * changes, so nothing ever consumed it and Back stayed pointed at the
-   * page it had just returned to.
    */
   const popBrowsingOrigin = useCallback((): BrowsingOrigin | null => {
     if (!browsingOrigin) return null
     setBrowsingTrail((trail) => trail.slice(0, -1))
-    setPendingRestore(browsingOrigin)
     return browsingOrigin
   }, [browsingOrigin])
-
-  const clearPendingRestore = useCallback(() => setPendingRestore(null), [])
 
   // No playback gate here (spec decision: keep the dashboard visible
   // without a TorBox connection). The renderer cannot see what is on this
@@ -3758,8 +3728,6 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       openDetail,
       openPerson,
       popBrowsingOrigin,
-      pendingRestore,
-      clearPendingRestore,
       resolvingMedia,
       cancelPlaybackPreparation,
       playbackTakeoverFailure,
@@ -3866,8 +3834,6 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       openDetail,
       openPerson,
       popBrowsingOrigin,
-      pendingRestore,
-      clearPendingRestore,
       resolvingMedia,
       cancelPlaybackPreparation,
       playbackTakeoverFailure,

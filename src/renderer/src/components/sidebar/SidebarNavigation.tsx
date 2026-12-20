@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
+import { scrollPageToTop } from '@renderer/lib/mediaHub/pagePosition'
 import { NAV_ITEMS } from '@renderer/data/constants'
 import { Icon } from '@renderer/components/icons/Icon'
 import styles from './SidebarNavigation.module.css'
@@ -210,6 +211,11 @@ export function SidebarNavigation() {
     ? NAV_ITEMS.filter((item) => !MOBILE_PRIMARY_IDS.includes(item.id))
     : []
   const isActive = (href: string) => (href === '/' ? pathname === '/' : pathname.startsWith(href))
+  // A page reopens where it was left (PagePosition), so pressing the item of
+  // the one already open is the way back to its top.
+  const toTopIfOpen = (href: string): void => {
+    if (pathname === href) scrollPageToTop()
+  }
   const overflowActive = overflowItems.some((item) => isActive(item.href))
 
   // Roving tabindex: the whole rail is ONE tab stop, and arrows move
@@ -365,6 +371,7 @@ export function SidebarNavigation() {
               <Link
                 to={item.href}
                 data-nav-item
+                onClick={() => toTopIfOpen(item.href)}
                 tabIndex={index === focusableIndex ? 0 : -1}
                 className={`${styles.item} ${active ? styles.itemActive : ''}`}
                 aria-current={active ? 'page' : undefined}
@@ -419,6 +426,7 @@ export function SidebarNavigation() {
                       key={item.id}
                       to={item.href}
                       role="menuitem"
+                      onClick={() => toTopIfOpen(item.href)}
                       className={`${styles.moreSheetItem} ${active ? styles.itemActive : ''}`}
                     >
                       <Icon name={item.icon} size={16} />

@@ -17,7 +17,7 @@ import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useAppState } from '@renderer/context/AppStateContext'
 import { airedEpisodes, catalogItemToMediaItem } from '@renderer/lib/mediaHub/adapters'
 import { DETAIL_CONFIGS } from '@renderer/lib/mediaHub/detailAdapters'
-import { useRestoreBrowsingOrigin } from '@renderer/lib/mediaHub/useRestoreBrowsingOrigin'
+import { RETURNING } from '@renderer/lib/mediaHub/pagePosition'
 import type {
   AnimeStoryLink,
   AnimeStoryOrder,
@@ -559,8 +559,6 @@ export function MediaDetailPage({ kind }: { kind: MediaKind }) {
       ? ((nextEpisode ?? playableInOrder[0] ?? episodes[0])?.season ?? seasons[0])
       : null)
 
-  useRestoreBrowsingOrigin(metaStatus !== 'loading')
-
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.key !== 'Escape') return
@@ -587,7 +585,7 @@ export function MediaDetailPage({ kind }: { kind: MediaKind }) {
     // does not remount when only the id changes, so nothing downstream
     // ever consumed the entry.
     const origin = popBrowsingOrigin()
-    navigate(origin ? origin.route : `/${config.path}`)
+    navigate(origin ? origin.route : `/${config.path}`, { state: RETURNING })
   }
 
   function handlePlay(season?: number, episode?: number): void {

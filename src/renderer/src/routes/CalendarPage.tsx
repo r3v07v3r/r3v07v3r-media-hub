@@ -11,16 +11,15 @@
 // six-and-a-half-week grid, reading the same catalog.calendar() feed.
 
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useRememberedState } from '@renderer/hooks/useRememberedState'
 import type { CalendarEntry } from '@shared/media-hub/types'
 import type { MediaItem } from '@renderer/types'
 import { useAppState } from '@renderer/context/AppStateContext'
-import { useRestoreBrowsingOrigin } from '@renderer/lib/mediaHub/useRestoreBrowsingOrigin'
 import styles from './MyStuff.module.css'
 import { ArtworkImage } from '@renderer/components/media/ArtworkImage'
 import { Icon } from '@renderer/components/icons/Icon'
 
 export default function CalendarPage() {
-  useRestoreBrowsingOrigin(true)
   return (
     <div className={`${styles.wrap} ${styles.calendarPage}`}>
       <h1 className={styles.heading}>Calendar</h1>
@@ -242,7 +241,7 @@ function CalendarGrid({
   // a way to the rest.
   const frameRef = useRef<HTMLDivElement>(null)
   const [perPage, setPerPage] = useState(weeks.length)
-  const [page, setPage] = useState(0)
+  const [page, setPage] = useRememberedState('calendar:page', 0)
 
   useEffect(() => {
     const frame = frameRef.current

@@ -32,17 +32,6 @@ import { filterStateToCatalogQuery, type CategoryFilterState } from './categoryF
 
 const BROWSE_PAGE_SIZE = 60
 
-/** ensureItem's RUNAWAY GUARD, not its reach. The loop's real
- *  terminator is the honest end of the result set (appendPage returns
- *  null once the backend runs dry) — a Back-restore target must be
- *  reachable however deep the person actually scrolled, so no page
- *  budget smaller than the grid's own depth is defensible. What this
- *  bounds is the pathological case only: a STALE id hunting through an
- *  enormous filtered set would otherwise crawl it to the end. Two
- *  hundred pages is twelve thousand titles — past any real scroll
- *  depth, a fraction of a deep index. */
-const ENSURE_ITEM_MAX_PAGES = 200
-
 /** The backend clamps every query's limit to 500 (database.ts's
  *  indexQuery) — mirrored here so the in-place reload knows to page in
  *  chunks rather than asking for a 900-row window and getting 500. */
@@ -65,9 +54,6 @@ interface CatalogBrowseResult {
   error: boolean
   hasMore: boolean
   loadMore: () => void
-  /** Pages forward (bounded) until the id is present, for Back-restore.
-   *  Resolves true when found, false when the cap ran out first. */
-  ensureItem: (id: string) => Promise<boolean>
 }
 
 interface BrowseState {
@@ -370,7 +356,7 @@ export function useCatalogBrowse(
             }
           : previous
       )
-      // The ref too, synchronously, so ensureItem's loop sees progress
+      // The ref too, synchronously, so a second append sees progress
       // without waiting for a re-render to write it back.
       stateRef.current = {
         ...snapshot,
@@ -441,22 +427,6 @@ export function useCatalogBrowse(
     void appendPage()
   }, [appendPage])
 
-  const ensureItem = useCallback(
-    async (id: string): Promise<boolean> => {
-      if (stateRef.current.rows.some((row) => row.id === id)) return true
-      for (let page = 0; page < ENSURE_ITEM_MAX_PAGES; page++) {
-        const result = await appendPage()
-        // Found-check BEFORE the null-check: the final page of a view is
-        // short, and appendPage reports it as null-with-rows-merged — a
-        // target sitting on that very page must still count as found.
-        if (stateRef.current.rows.some((row) => row.id === id)) return true
-        if (!result) return false
-      }
-      return false
-    },
-    [appendPage]
-  )
-
   const items = useMemo(
     () => adapt(current.rows, current.completedIds),
     [current.rows, current.completedIds, adapt]
@@ -471,8 +441,7 @@ export function useCatalogBrowse(
     loading: current.loading || (current.total === 0 && !current.error && kindState === 'loading'),
     error: current.error,
     hasMore: !current.end && current.rows.length < current.total,
-    loadMore,
-    ensureItem
+    loadMore
   }
 }
 

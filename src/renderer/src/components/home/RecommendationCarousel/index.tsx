@@ -74,7 +74,7 @@ export function RecommendationCarousel({ planned }: { planned?: PlannedRail }) {
   // of the request on exactly the path that matters — coming back to
   // Planned from a title opened out of it. The rail stays mounted and
   // empty for that moment instead, which is also what keeps its
-  // `data-rail-id` in the DOM for restoreBrowsingOrigin to find.
+  // `data-rail-id` in the DOM for pagePosition.ts to find.
   //
   // Settled includes REFUSED. `loading` stays up for a rejected lookup
   // (useCatalogByIds holds stale rows rather than blinking a list away),
@@ -330,7 +330,7 @@ export function RecommendationCarousel({ planned }: { planned?: PlannedRail }) {
         <div className={styles.scrollerWrap}>
           {/* `data-rail-id` differs per tab so each rail's scroll offset is
               restored to its own row rather than to whichever was last
-              open — see useRestoreBrowsingOrigin. */}
+              open — see pagePosition.ts. */}
           <ul
             className={`${styles.scroller} thin-scroll`}
             ref={scrollerRef}

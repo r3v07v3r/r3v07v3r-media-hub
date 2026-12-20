@@ -21,7 +21,6 @@ import { ArtworkImage } from '@renderer/components/media/ArtworkImage'
 import grid from '@renderer/components/category/MediaGrid.module.css'
 import { useAppState } from '@renderer/context/AppStateContext'
 import { resolveArtwork } from '@renderer/lib/artwork'
-import { useRestoreBrowsingOrigin } from '@renderer/lib/mediaHub/useRestoreBrowsingOrigin'
 import { useCollections, type Collections } from '@renderer/lib/mediaHub/useCollections'
 import { useSeasonHistory, useUniverseItems } from '@renderer/lib/mediaHub/useUniverseItems'
 import { getWatchStatus, type WatchStatus } from '@renderer/lib/mediaHub/watchStatus'
@@ -275,7 +274,6 @@ function CollectionBrowser({ collections }: { collections: Collections }) {
 
 /** Every universe, as a tile. */
 export default function CollectionsPage() {
-  useRestoreBrowsingOrigin(true)
   const { continueWatching, pushNotification } = useAppState()
   const collections = useCollections()
   const items = useUniverseItems(collections.shown)
@@ -407,7 +405,6 @@ const ORDER_LABELS: Record<UniverseOrder, string> = {
 
 /** One universe, first to last. */
 export function CollectionPage() {
-  useRestoreBrowsingOrigin(true)
   const { id } = useParams<{ id: string }>()
   const collections = useCollections()
   const universe = collections.find(id ?? '')

@@ -13,7 +13,6 @@
 import { useAppState } from '@renderer/context/AppStateContext'
 import { RequiresSetup } from '@renderer/components/layout/RequiresSetup'
 import { useServiceReadiness } from '@renderer/hooks/useServiceReadiness'
-import { useRestoreBrowsingOrigin } from '@renderer/lib/mediaHub/useRestoreBrowsingOrigin'
 import { Icon } from '@renderer/components/icons/Icon'
 import { MediaCard } from '@renderer/components/home/RecommendationCarousel/MediaCard'
 import rail from '@renderer/components/home/RecommendationCarousel/RecommendationCarousel.module.css'
@@ -22,7 +21,6 @@ import styles from './ForYouPage.module.css'
 
 export default function ForYouPage() {
   // A common origin for detail pages, like Home and the category pages.
-  useRestoreBrowsingOrigin(true)
   const { recommendations, recommendationRails, homeFeedLoading, homeFeedError, refreshHomeFeed } =
     useAppState()
   const picks = recommendations

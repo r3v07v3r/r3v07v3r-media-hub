@@ -32,15 +32,6 @@ interface MediaGridProps {
    *  for a failed catalog:list, which is a different backend and must not
    *  claim to be the search one. */
   errorTitle?: string
-  /** Seeds the initial reveal batch above BATCH — used when restoring a
-   *  browsing position (see useRestoreBrowsingOrigin) whose focused card
-   *  was further down the list than one batch would normally render, so
-   *  it's actually present in the DOM for the restore step to find and
-   *  scroll to. Only matters on this component's first mount (a plain
-   *  useState initializer, not synced on every prop change) — CategoryPage
-   *  computes it once from whatever's in the currently-pending
-   *  BrowsingOrigin, which is exactly the mount this needs to affect. */
-  initialVisibleCount?: number
   /**
    * Label each card with what it is.
    *
@@ -63,11 +54,10 @@ export function MediaGrid({
   emptyTitle = 'No titles match these filters',
   emptyMessage = 'Try widening a filter or clearing them all.',
   errorTitle = "Couldn't reach the search backend",
-  initialVisibleCount,
   showKind = false,
   showProvenance = false
 }: MediaGridProps) {
-  const [visibleCount, setVisibleCount] = useState(initialVisibleCount ?? BATCH)
+  const [visibleCount, setVisibleCount] = useState(BATCH)
   // Read inside the observer callback below instead of closing over
   // `items.length` directly — the callback ref (see sentinelRef) only
   // (re)creates the observer when the sentinel <li> itself mounts or

@@ -12,13 +12,14 @@
 // one destination.
 
 import { useEffect, useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useAppState } from '@renderer/context/AppStateContext'
 import { RequiresSetup } from '@renderer/components/layout/RequiresSetup'
 import { useServiceReadiness } from '@renderer/hooks/useServiceReadiness'
 import { TRACKERS_NAMED } from '@renderer/lib/traktOffered'
 import { useCatalogByIds } from '@renderer/lib/mediaHub/useCatalogByIds'
 import { Icon } from '@renderer/components/icons/Icon'
-import { useRestoreBrowsingOrigin } from '@renderer/lib/mediaHub/useRestoreBrowsingOrigin'
+import { useRememberedState } from '@renderer/hooks/useRememberedState'
 import { useMediaHubLists, useMediaHubPlays } from '@renderer/lib/mediaHub/hooks'
 import { applyWatchStateFilters } from '@renderer/lib/mediaHub/categoryFilters'
 import type { MediaItem } from '@renderer/types'
@@ -287,7 +288,10 @@ function ListsView({
   const { openDetail, libraryKey, plannedSources, adaptCatalogItems, catalogKindStates } =
     useAppState()
   const indexRevision = `${catalogKindStates.movie}:${catalogKindStates.series}:${catalogKindStates.anime}`
-  const [filters, setFilters] = useState<PlannedFilterState>(EMPTY_PLANNED_FILTERS)
+  const [filters, setFilters] = useRememberedState<PlannedFilterState>(
+    'my-stuff:planned-filters',
+    EMPTY_PLANNED_FILTERS
+  )
   const ready = useServiceReadiness()
 
   // No sync button here: Sync now on the Watchlists panel runs the same pull and
@@ -299,7 +303,7 @@ function ListsView({
 
   const { lists, loaded, create, rename, remove, removeItem } = useMediaHubLists(libraryKey)
   // null selects My List; a list id selects that one.
-  const [selected, setSelected] = useState<string | null>(null)
+  const [selected, setSelected] = useRememberedState<string | null>('my-stuff:list', null)
   // Carries the list it came from.
   //
   // Switching from one list to another kept the previous list's titles on
@@ -683,8 +687,16 @@ export default function MyStuffPage() {
   // settling (first seed on a fresh database included) is exactly when
   // an early empty answer stops being true.
   const indexRevision = `${catalogKindStates.movie}:${catalogKindStates.series}:${catalogKindStates.anime}`
-  const [tab, setTab] = useState<TabId>('planned')
-  useRestoreBrowsingOrigin(true)
+  // The tab lives in the URL (?tab=history) rather than in local state, so
+  // opening a title from a tab and pressing Back lands on that same tab:
+  // the browsing trail records the route with its search string.
+  const [search, setSearch] = useSearchParams()
+  const requestedTab = search.get('tab')
+  const tab: TabId = TABS.some((entry) => entry.id === requestedTab)
+    ? (requestedTab as TabId)
+    : 'planned'
+  const setTab = (next: TabId): void =>
+    setSearch(next === 'planned' ? {} : { tab: next }, { replace: true })
 
   // Global defaults only, no per-page override — same as the Mood Browser.
   // Except Hide Disliked, which never applies here: these tabs are the

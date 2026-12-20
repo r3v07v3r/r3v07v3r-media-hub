@@ -21,7 +21,7 @@
 
 import type { HomeRail, MediaItem, Recommendation } from '@renderer/types'
 import type { MediaKind } from '@shared/media-hub/types'
-import { isDetailRoute } from './browsingContext'
+import { isDrillDownRoute } from './browsingContext'
 
 /** What a change is known to have done to a title's own flags, applied to
  *  the held copy: the copy was built before the change, and a title that
@@ -133,7 +133,7 @@ export function holdTouchedEntries<F extends HoldableFeed>(
 /** A page opened on top of another rather than a top-level page of its own:
  *  a title's page, or a person's page opened from one. */
 function isPushedPage(pathname: string): boolean {
-  return isDetailRoute(pathname) || /^\/people\/[^/]+$/.test(pathname)
+  return isDrillDownRoute(pathname)
 }
 
 /**

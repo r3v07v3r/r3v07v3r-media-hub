@@ -10,7 +10,6 @@ import { MOOD_CATEGORIES, leadMoodFor, moodLabelsFor } from '@renderer/data/cons
 import { Icon } from '@renderer/components/icons/Icon'
 import { MediaGrid } from '@renderer/components/category/MediaGrid'
 import { rankMoodSpotlight } from '@renderer/lib/mediaHub/moodSpotlight'
-import { useRestoreBrowsingOrigin } from '@renderer/lib/mediaHub/useRestoreBrowsingOrigin'
 import styles from './MoodExplorePage.module.css'
 
 /** Rows fetched per (kind, genre) when asking the index for a mood's
@@ -143,8 +142,6 @@ export default function MoodExplorePage() {
       results.some((item) => item.mediaKind && catalogKindStates[item.mediaKind] === 'failed'),
     [stillArriving, results, catalogKindStates]
   )
-
-  useRestoreBrowsingOrigin(true)
 
   return (
     <div
