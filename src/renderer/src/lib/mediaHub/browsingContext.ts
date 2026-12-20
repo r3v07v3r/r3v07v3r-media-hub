@@ -115,7 +115,9 @@ export function deriveBrowsingLabel(params: {
 }): string {
   const { pathname, searchParams, categorySearch, activeMood } = params
 
-  if (pathname === '/my-stuff') return 'My List'
+  if (pathname === '/my-stuff') {
+    return searchParams.get('tab') === 'history' ? 'History' : 'My Stuff'
+  }
   if (pathname === '/downloads') return 'Downloads'
 
   const kindLabel: Record<string, string> = {
