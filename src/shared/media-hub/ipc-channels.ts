@@ -201,6 +201,9 @@ export const MEDIA_HUB_CHANNELS = {
   trackingSetTitleStatus: 'mediahub:tracking:set-title-status',
   trackingGetPosition: 'mediahub:tracking:get-position',
   trackingSavePosition: 'mediahub:tracking:save-position',
+  /** Remove from Continue Watching: the title stays out of the row until an
+   *  episode is watched after this moment. Lists and history are untouched. */
+  trackingDismissContinue: 'mediahub:tracking:dismiss-continue',
   trackingListPositions: 'mediahub:tracking:list-positions',
   trackingReconcileCheck: 'mediahub:tracking:reconcile-check',
   trackingReconcileResolve: 'mediahub:tracking:reconcile-resolve',
@@ -407,6 +410,9 @@ export const MEDIA_HUB_CHANNELS = {
   // The player overlay asks for the control centre in the main window (a setup
   // button); main focuses that window and pushes the same channel to it.
   uiOpenControlCentre: 'mediahub:ui:open-control-centre', // invoke + push event
+  // A link from outside the app (main/titleLinks.ts): the invoke collects one that
+  // arrived before the renderer did, the push delivers every later one.
+  uiOpenTitle: 'mediahub:ui:open-title', // invoke + push event
 
   // Downloads
   downloadBlocked: 'mediahub:download:blocked', // push event — a file was refused

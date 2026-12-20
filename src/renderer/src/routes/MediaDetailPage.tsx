@@ -145,6 +145,14 @@ export function MediaDetailPage({ kind }: { kind: MediaKind }) {
   // this title really has.
   const location = useLocation()
   const openedSeason = (location.state as { season?: number } | null)?.season ?? null
+  // A navigation that names a season outranks a pick made before it. The title
+  // may be the one already open (a link from outside the app), and then the
+  // reset in the primary fetch below never runs.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- a new navigation is the event being answered
+    if (openedSeason !== null) setSelectedSeasonOverride(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- per navigation, also when it names the same season again
+  }, [location.key])
 
   // Primary fetch — the one thing the page genuinely can't render without.
   useEffect(() => {

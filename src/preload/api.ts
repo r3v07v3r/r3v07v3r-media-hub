@@ -122,6 +122,7 @@ import type {
   ViewingStats,
   WatchStatusDiscrepancy
 } from '../shared/media-hub/types'
+import type { TitleLink } from '../shared/media-hub/titleLink'
 import type { OllamaTitleRef } from '../shared/media-hub/ollama'
 import type { Anime4kSettings, Anime4kStatus } from '../shared/media-hub/anime4k'
 import type {
@@ -730,6 +731,9 @@ export function createApi(transport: ApiTransport) {
           transport.invoke(MEDIA_HUB_CHANNELS.trackingGetPosition, payload),
         savePosition: (payload: SavePositionPayload): Promise<{ ok: true }> =>
           transport.invoke(MEDIA_HUB_CHANNELS.trackingSavePosition, payload),
+        /** Remove from Continue Watching until the title is watched again. */
+        dismissContinue: (payload: { id: string }): Promise<{ ok: true }> =>
+          transport.invoke(MEDIA_HUB_CHANNELS.trackingDismissContinue, payload),
         /** Every resume bookmark stored for one title, in one call — what
          *  the detail page's episode grid draws its per-tile "N min left"
          *  slivers from. */
@@ -1178,7 +1182,13 @@ export function createApi(transport: ApiTransport) {
           subscribe<{ section: string; anchor?: string }>(
             MEDIA_HUB_CHANNELS.uiOpenControlCentre,
             onEvent
-          )
+          ),
+        /** The title the app was started with a link to, once; null if none. */
+        takeOpenTitle: (): Promise<TitleLink | null> =>
+          transport.invoke(MEDIA_HUB_CHANNELS.uiOpenTitle),
+        /** A link opened while the app is running. */
+        onOpenTitle: (onEvent: (link: TitleLink) => void): (() => void) =>
+          subscribe<TitleLink>(MEDIA_HUB_CHANNELS.uiOpenTitle, onEvent)
       },
 
       profiles: {

@@ -25,6 +25,7 @@ import { pathToFileURL } from 'node:url'
 
 import {
   continueWatchingList,
+  continueWatchingShown,
   homeDetailWants,
   homeWatchedCounts,
   plannedList
@@ -281,6 +282,63 @@ check('a later season in progress asks for the SHOW, and is counted where its ro
   )
 })
 
+check('a show on no list, watched recently, is asked for; an old one and a film are not', () => {
+  const at = (id: string, type: MediaKind, watchedAt: string, season: number | null = 1) =>
+    ({ id, type, season, episode: season == null ? null : 1, watchedAt }) as HistoryEntry
+  const { wanted } = homeDetailWants({
+    tracked: [item('tt-listed', 'series')],
+    history: [
+      at('tt-listed', 'series', '2026-12-01T00:00:00Z'),
+      at('kitsu:9962', 'anime', '2026-12-17T11:00:00Z'),
+      at('tt-older', 'series', '2026-12-10T00:00:00Z'),
+      at('tt-long-ago', 'series', '2024-05-31T00:00:00Z'),
+      at('tt-film', 'movie', '2026-12-16T00:00:00Z', null)
+    ],
+    historyIdOf: sameId,
+    seasonOf,
+    startedSince: '2026-09-18T00:00:00Z'
+  })
+  assert.deepEqual(wanted, [
+    { type: 'series', id: 'tt-listed', countFor: 'tt-listed' },
+    // Newest first, and only for the row: no count is filed under them.
+    { type: 'anime', id: 'kitsu:9962', countFor: null },
+    { type: 'series', id: 'tt-older', countFor: null }
+  ])
+})
+
+check('without startedSince only listed shows are asked for, as before', () => {
+  const { wanted } = homeDetailWants({
+    tracked: [],
+    history: [play('tt-unlisted', 'series', 1, 1)],
+    historyIdOf: sameId,
+    seasonOf
+  })
+  assert.deepEqual(wanted, [])
+})
+
+check('Continue Watching leaves out dropped titles, and removed ones until watched again', () => {
+  const row = (id: string, lastWatchedAt: string, trackedId?: string) =>
+    ({ id, lastWatchedAt, ...(trackedId ? { trackedId } : {}) }) as never
+  const rows = [
+    row('dropped', '2026-12-17T10:00:00Z'),
+    row('show', '2026-12-17T10:00:00Z', 'dropped-season'),
+    row('removed', '2026-12-16T10:00:00Z'),
+    row('removed-then-watched', '2026-12-17T10:00:00Z'),
+    row('kept', '2026-12-15T10:00:00Z')
+  ]
+  const shown = continueWatchingShown(rows, {
+    disliked: new Set(['dropped', 'dropped-season']),
+    dismissed: new Map([
+      ['removed', '2026-12-16T12:00:00Z'],
+      ['removed-then-watched', '2026-12-16T12:00:00Z']
+    ])
+  })
+  assert.deepEqual(
+    shown.map((r: { id: string }) => r.id),
+    ['removed-then-watched', 'kept']
+  )
+})
+
 check('a later season not yet started is planned, and asks for nothing', () => {
   // The show has viewings, but none of this season.
   const { wanted, seasonCount } = homeDetailWants({
@@ -341,6 +399,51 @@ check('a later season with rows of its own keeps its own card, and only that one
   assert.deepEqual(wanted, [{ type: 'anime', id: 'kitsu:2', countFor: 'kitsu:2' }])
   assert.equal(seasonCount.get('kitsu:2'), 1, 'still counted, for the larger of the two')
   assert.equal(onBehalfOf.size, 0)
+})
+
+check('a recent later season with rows of its own still gets one card, not two', () => {
+  // The same case as above, as the Home screen asks for it: recent viewings
+  // of shows on no list are wanted too. The show is on no list, but the
+  // viewings under it are of the tracked season that already has its card.
+  const { wanted, onBehalfOf } = homeDetailWants({
+    tracked: [item('kitsu:2', 'anime')],
+    history: [play('kitsu:2', 'anime', 1, 1), play('kitsu:1', 'anime', 2, 2)],
+    historyIdOf: showOf,
+    seasonOf,
+    startedSince: '2026-09-18T00:00:00Z'
+  })
+  assert.deepEqual(wanted, [{ type: 'anime', id: 'kitsu:2', countFor: 'kitsu:2' }])
+  assert.equal(onBehalfOf.size, 0)
+})
+
+check('a later season with only a special of its own leaves the show its card', () => {
+  // The special gives the season's own detail nothing to count, so it makes
+  // no card, and the recent viewings under the show are the only way in.
+  const { wanted } = homeDetailWants({
+    tracked: [item('kitsu:2', 'anime')],
+    history: [play('kitsu:2', 'anime', 0, 1), play('kitsu:1', 'anime', 2, 2)],
+    historyIdOf: showOf,
+    seasonOf,
+    startedSince: '2026-09-18T00:00:00Z'
+  })
+  assert.deepEqual(wanted, [
+    { type: 'anime', id: 'kitsu:2', countFor: 'kitsu:2' },
+    { type: 'anime', id: 'kitsu:1', countFor: null }
+  ])
+})
+
+check('the show still comes back for a recent season that has no card of its own', () => {
+  const { wanted } = homeDetailWants({
+    tracked: [item('kitsu:2', 'anime')],
+    history: [play('kitsu:2', 'anime', 1, 1), play('kitsu:1', 'anime', 1, 3)],
+    historyIdOf: showOf,
+    seasonOf,
+    startedSince: '2026-09-18T00:00:00Z'
+  })
+  assert.deepEqual(wanted, [
+    { type: 'anime', id: 'kitsu:2', countFor: 'kitsu:2' },
+    { type: 'anime', id: 'kitsu:1', countFor: null }
+  ])
 })
 
 // ---------------------------------------------------------------------------

@@ -29,6 +29,7 @@ export function ContinueWatchingPanel({ kindFilter, className }: ContinueWatchin
     startPartyPlayback,
     markContinueWatching,
     removeContinueWatching,
+    dropContinueWatching,
     openDetail
   } = useAppState()
 
@@ -166,8 +167,18 @@ export function ContinueWatchingPanel({ kindFilter, className }: ContinueWatchin
                       className={styles.hoverActionButton}
                       onClick={() => removeContinueWatching(m.id)}
                       aria-label={`Remove ${m.title} from Continue Watching`}
+                      title="Remove (comes back if you watch it again)"
                     >
                       <Icon name="trash" />
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.hoverActionButton}
+                      onClick={() => dropContinueWatching(m)}
+                      aria-label={`Drop ${m.title}`}
+                      title="Drop: not finishing it, don't show it again"
+                    >
+                      <Icon name="thumbs-down" />
                     </button>
                     <button
                       type="button"

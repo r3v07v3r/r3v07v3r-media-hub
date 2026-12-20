@@ -14,6 +14,7 @@ import { toggleMainWindowFullscreen } from './media-hub/windowFullscreen'
 import { MEDIA_HUB_CHANNELS } from '../shared/media-hub/ipc-channels'
 import { installCrashCapture } from './media-hub/feedback/crashCapture'
 import { installPermissionHandler, isOwnRendererUrl } from './media-hub/permissions'
+import { claimSingleInstance, startTitleLinks } from './titleLinks'
 
 // Fixed 1920x1080 design canvas (spec section 1) — the composition is built
 // pixel-for-pixel at this resolution first; responsive scaling is a later
@@ -25,6 +26,12 @@ const DESIGN_HEIGHT = 1080
 // registration) — see appProtocol.ts for why production loads over this
 // custom scheme instead of file://.
 registerAppSchemeAsPrivileged()
+
+// A second launch has handed itself to the first by now (see titleLinks.ts).
+// exit, not quit: nothing has started, so there is nothing for before-quit to
+// tear down.
+const isOnlyInstance = claimSingleInstance()
+if (!isOnlyInstance) app.exit(0)
 
 function createWindow(): void {
   // Create the browser window.
@@ -152,6 +159,7 @@ function watchFullscreenShortcut(window: BrowserWindow): void {
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
 app.whenReady().then(async () => {
+  if (!isOnlyInstance) return
   registerAppSchemeHandler()
 
   // Before any window exists, so there is no window-shaped gap at startup
@@ -174,6 +182,7 @@ app.whenReady().then(async () => {
   // exist before a secret can be read.
   await prepareBackend()
   startBackend()
+  startTitleLinks()
 
   // After the backend, so settings (is diagnostics on, this install's id)
   // can be read; before the window, so a renderer that dies on its first

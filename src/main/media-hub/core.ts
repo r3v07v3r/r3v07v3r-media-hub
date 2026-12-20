@@ -1705,6 +1705,28 @@ export function mergeContinueWatching(
   )
 }
 
+/**
+ * Continue Watching without what somebody took out of it: titles marked Not
+ * interested (dropped: started and not going to be finished), and titles
+ * removed from the row (`dismissed`, id -> when) until one is watched again
+ * after the removal.
+ */
+export function continueWatchingShown(
+  rows: readonly ContinueWatchingEntry[],
+  hidden: { disliked: ReadonlySet<string>; dismissed: ReadonlyMap<string, string> }
+): ContinueWatchingEntry[] {
+  return rows.filter((row) => {
+    const id = String(row.id)
+    if (hidden.disliked.has(id) || (row.trackedId && hidden.disliked.has(row.trackedId))) {
+      return false
+    }
+    const at = hidden.dismissed.get(id)
+    if (!at) return true
+    const watched = Date.parse(row.lastWatchedAt)
+    return Number.isFinite(watched) && watched > Date.parse(at)
+  })
+}
+
 /** One title Home needs the episode list of. */
 export interface HomeDetailWant {
   type: MediaKind
@@ -1732,6 +1754,13 @@ export interface HomeDetailWant {
  * detail the viewings match, and the page a Continue Watching card should
  * open. Without that a season somebody is half way through sat in neither
  * of Home's rows.
+ *
+ * Shows that are on no list come in too, when one of them was watched since
+ * `startedSince` (an ISO time): Continue Watching is every show in progress,
+ * and somebody who just plays a show without planning it first expects to
+ * find it there. Bounded by recency because a long imported history holds
+ * hundreds of shows started years ago, each an episode list to fetch, and
+ * none of them is anything anybody is about to continue.
  */
 export function homeDetailWants(input: {
   tracked: readonly TrackedItem[]
@@ -1741,6 +1770,8 @@ export function homeDetailWants(input: {
   /** Which season of that show a later season is; only asked when
    *  historyIdOf differs from the item's own id. */
   seasonOf: (item: TrackedItem) => number
+  /** ISO time: shows on no list, watched since then, are wanted too. */
+  startedSince?: string
 }): {
   wanted: HomeDetailWant[]
   seasonCount: Map<string, number>
@@ -1768,6 +1799,17 @@ export function homeDetailWants(input: {
   const trackedIds = new Set(input.tracked.map((item) => String(item.id)))
   const seasonCount = new Map<string, number>()
   const onBehalfOf = new Map<string, string>()
+  // show id -> the seasons of it a tracked later season already has a card
+  // for, under its own id. The recent-shows pass below must not bring the
+  // show back for those viewings: it would be a second tile for one season.
+  const ownCard = new Map<string, Set<number>>()
+  // Only a regular episode makes that card: a special alone counts for
+  // nothing in continueWatchingList, and the show is then the only card.
+  const regularIds = new Set(
+    input.history
+      .filter((entry) => (entry.season ?? 1) > 0 && typeof entry.episode === 'number')
+      .map((entry) => String(entry.id))
+  )
   for (const item of input.tracked) {
     const id = String(item.id)
     const showId = input.historyIdOf(item)
@@ -1785,9 +1827,33 @@ export function homeDetailWants(input: {
     // the show was grouped, or played from its own page): it has a detail
     // and a card of its own already, and the show's would be a second tile
     // for the same thing.
+    if (regularIds.has(id)) {
+      const seasons = ownCard.get(showId) ?? new Set<number>()
+      seasons.add(season)
+      ownCard.set(showId, seasons)
+      continue
+    }
     if (episodes.size === 0 || startedIds.has(id)) continue
     want(item.type, showId, null)
     if (!trackedIds.has(showId) && !onBehalfOf.has(showId)) onBehalfOf.set(showId, id)
+  }
+  // Last, so a show a later season asked for keeps its onBehalfOf, and only
+  // shows: a film is in the row through its bookmark (filmContinueWatchingRows).
+  const since = input.startedSince ? Date.parse(input.startedSince) : NaN
+  if (Number.isFinite(since)) {
+    const latest = new Map<string, { type: MediaKind; at: number }>()
+    for (const entry of input.history) {
+      if (entry.type === 'movie' || entry.season == null || entry.episode == null) continue
+      const at = Date.parse(entry.watchedAt ?? '')
+      if (!Number.isFinite(at) || at < since) continue
+      const id = String(entry.id)
+      if (ownCard.get(id)?.has(entry.season)) continue
+      const seen = latest.get(id)
+      if (!seen || at > seen.at) latest.set(id, { type: entry.type, at })
+    }
+    for (const [id, { type }] of [...latest].sort((a, b) => b[1].at - a[1].at)) {
+      if (!trackedIds.has(id)) want(type, id, null)
+    }
   }
   return { wanted, seasonCount, onBehalfOf }
 }

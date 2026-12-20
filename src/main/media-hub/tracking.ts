@@ -87,6 +87,7 @@ import {
 import {
   airingStatus,
   continueWatchingList,
+  continueWatchingShown,
   filmContinueWatchingRows,
   homeDetailWants,
   homeWatchedCounts,
@@ -266,6 +267,10 @@ import {
   type RemoteRead,
   type SyncShow
 } from './episodeSync'
+
+/** How far back a show on no list counts as in progress for Continue
+ *  Watching (homeDetailWants' startedSince). Listed shows have no limit. */
+const CONTINUE_UNLISTED_DAYS = 90
 
 /** Result of a single "push this watch-state change to Simkl" attempt, merged into every mark/unmark handler's response. */
 interface SimklSyncResult {
@@ -3058,6 +3063,12 @@ export function registerTrackingIpc(): void {
     }
   )
 
+  handle<{ id: string }, { ok: true }>(MEDIA_HUB_CHANNELS.trackingDismissContinue, (_e, { id }) => {
+    getDatabase().dismissContinue(String(id || ''))
+    notifyLibraryChanged('continue-dismissed', 'history')
+    return { ok: true }
+  })
+
   // Every bookmark for one title in a single call — see
   // EpisodePlaybackPosition's own doc comment for why the episode grid
   // can't reasonably use trackingGetPosition once per row.
@@ -3601,7 +3612,8 @@ export function registerTrackingIpc(): void {
       tracked,
       history,
       historyIdOf,
-      seasonOf: (item) => showOf(item)?.season ?? 1
+      seasonOf: (item) => showOf(item)?.season ?? 1,
+      startedSince: new Date(Date.now() - CONTINUE_UNLISTED_DAYS * 86_400_000).toISOString()
     })
     const fetched = await mapWithLimit(wanted, (x) => metadata(x.type, x.id, 'visible'))
     const details = fetched.filter((x): x is CatalogItem => Boolean(x))
@@ -3640,13 +3652,17 @@ export function registerTrackingIpc(): void {
       ...indexed,
       ...looked.filter((x): x is CatalogItem => Boolean(x))
     ])
-    const continueWatching = mergeContinueWatching(continueWatchingList(details, history), filmRows)
+    const inProgress = mergeContinueWatching(continueWatchingList(details, history), filmRows)
       // A show that is here only because a later season of it is on the
       // list says which season that is — see ContinueWatchingEntry.trackedId.
       .map((row) => {
         const trackedId = onBehalfOf.get(String(row.id))
         return trackedId ? { ...row, trackedId } : row
       })
+    const continueWatching = continueWatchingShown(inProgress, {
+      disliked: new Set(db.disliked().map((item) => String(item.id))),
+      dismissed: db.continueDismissals()
+    })
 
     return {
       tracked,
@@ -3654,7 +3670,9 @@ export function registerTrackingIpc(): void {
       continueWatching,
       planned: homePlannedRow(
         { tracked, startedIds, historyIdOf, watchedRegularCount, posters },
-        new Set(continueWatching.map((row) => String(row.id)))
+        // Everything in progress, shown or not: a show taken out of the row
+        // is still started, and does not belong among the plans.
+        new Set(inProgress.map((row) => String(row.id)))
       ),
       recommendations,
       animeRecommendations,

@@ -47,6 +47,7 @@ import type {
   StreamResolveResult,
   WatchStatusDiscrepancy
 } from '@shared/media-hub/types'
+import type { TitleLink } from '@shared/media-hub/titleLink'
 import type { ChangedEpisode, ProviderShortfall, TitleStatus } from '@shared/media-hub/types'
 import {
   mediaItemToTrackablePayload,
@@ -75,7 +76,8 @@ import {
   showsToAnnounce,
   toastAfterPlanToggle,
   toggleApplies,
-  unplannedToast
+  unplannedToast,
+  QUICK_UNDO_MS
 } from '@renderer/lib/mediaHub/statusToasts'
 import { heldPageAfterRoute, type HeldChange } from '@renderer/lib/mediaHub/heldFeed'
 import {
@@ -122,10 +124,13 @@ import type { PlannedServiceId } from '@shared/media-hub/types'
  *  through — always survive. */
 const MAX_TRAIL = 20
 
+/** As much of a title as opening its page needs. */
+type TitleRef = Pick<MediaItem, 'id' | 'mediaKind' | 'mediaType'>
+
 /** movie/series/anime -> the route each one's detail page lives at — the
  *  same plural/singular forms App.tsx's own /movies, /series, /anime
  *  category routes already use. */
-function mediaKindToDetailPath(media: MediaItem): string {
+function mediaKindToDetailPath(media: TitleRef): string {
   // Same fallback every other `kind` derivation in the renderer uses:
   // mediaKind is real backend data (undefined for some mock items), and
   // MediaType has no 'anime' member at all (see adapters.ts's toMediaType)
@@ -285,6 +290,9 @@ interface AppStateValue {
    *  — see markContinueWatching's own implementation comment for why. */
   markContinueWatching: (id: string, watched: boolean, media?: MediaItem) => void
   removeContinueWatching: (id: string) => void
+  /** Started and not going to be finished: Not interested, so it stays out
+   *  of Continue Watching and recommendations. Raises a toast with Undo. */
+  dropContinueWatching: (media: MediaItem) => void
 
   // Watch-status reconciliation — see tracking.ts's own header comment.
   // Movies only, surfaced a few seconds after startup when the local and
@@ -485,7 +493,7 @@ interface AppStateValue {
   /** `originLabelOverride`: only needed when opening a title from within
    *  another detail page — see the implementation's own comment. `season`
    *  opens a series on that season's tab (a collection's season stop). */
-  openDetail: (media: MediaItem, originLabelOverride?: string, season?: number) => void
+  openDetail: (media: TitleRef, originLabelOverride?: string, season?: number) => void
   /** Opens what else this catalog has of one person's — see routes/PersonPage.
    *  A drill-down from a title page, not a nav destination. */
   openPerson: (name: string) => void
@@ -1263,54 +1271,39 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           .catch(() => {})
         return
       }
-      // The title on the list this row is here for. Usually the row itself;
-      // for a show that is here because a later season of it is tracked on
-      // its own, that season (see ContinueWatchingEntry.trackedId).
-      const trackedId = entry.trackedId ?? id
-      // toggle() flips whatever the backend holds, so it is only ever sent
-      // for a title that is on the list. Sent for one that is not, Remove
-      // would ADD it — and push a plan-to-watch add for a show somebody is
-      // half way through.
-      if (!homeFeed.trackedIds.has(trackedId)) {
-        forgetContinueWatching(id)
-        return
-      }
-      // No dedicated "remove from continue watching" channel — untracking
-      // is what actually drops it from home:personalized's list.
+      // A show leaves the row until an episode of it is watched after now.
+      // Its list and history are left alone: the row holds started shows
+      // that are on no list too, so untracking (what Remove used to do)
+      // would not keep those out, and took a planned show off the plan.
       api.tracking
-        .toggle(mediaItemToTrackablePayload({ ...entry.media, id: trackedId }))
-        .then((result) => {
-          // Written straight to the snapshot rather than waiting for the
-          // refresh below, which throws during exactly the outage where
-          // this local write still succeeds. Without it the row came back
-          // on restart, and a second Remove toggled tracking the other way
-          // and re-added it.
+        .dismissContinue({ id })
+        .then(() => {
           forgetContinueWatching(id)
-          if (typeof result?.tracked === 'boolean') rememberTrackedId(trackedId, result.tracked)
           homeFeed.refresh()
-          // Remove took the title off the plan, so it gets the same "off
-          // your plan" toast as Remove from plan, and its Undo restores the
-          // row main held (restorePlan), which brings the row back here too.
-          // The plan set is updated first, or the Undo would find the title
-          // still planned and do nothing (toggleApplies).
-          if (result?.tracked === false) {
-            const removed = { ...entry.media, id: trackedId }
-            setMyList((prev) => {
-              if (!prev.has(trackedId)) return prev
-              const next = new Set(prev)
-              next.delete(trackedId)
-              return next
-            })
-            pushNotification(
-              unplannedToast(removed, activeProfileId, () =>
-                toggleMyListRef.current(removed, true, true)
-              )
-            )
-          }
         })
         .catch(() => {})
     },
-    [continueWatching, homeFeed, pushNotification, activeProfileId]
+    [continueWatching, homeFeed]
+  )
+
+  // Drop: started, and not going to be finished. Marked Not interested, which
+  // keeps it out of Continue Watching for good (not only until the next
+  // episode, as Remove does) and out of recommendations; undone from the
+  // toast or from My Stuff > Not for me.
+  const dropContinueWatching = useCallback(
+    (media: MediaItem) => {
+      setContinueWatching((prev) => prev.filter((c) => c.media.id !== media.id))
+      forgetContinueWatching(media.id)
+      toggleDisliked(media, true)
+      pushNotification({
+        tone: 'info',
+        message: `Dropped "${media.title}". It won't come back to Continue Watching or your recommendations.`,
+        profileId: activeProfileId,
+        durationMs: QUICK_UNDO_MS,
+        action: { label: 'Undo', run: () => toggleDisliked(media, false) }
+      })
+    },
+    [toggleDisliked, pushNotification, activeProfileId]
   )
 
   // A refused download is never routine — it's either something hostile
@@ -2028,7 +2021,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const openDetail = useCallback(
-    (media: MediaItem, originLabelOverride?: string, season?: number) => {
+    (media: TitleRef, originLabelOverride?: string, season?: number) => {
       const { location, navigate, categorySearch, activeMood } = navigationRef.current
       const route = `${location.pathname}${location.search}`
       const label =
@@ -2912,6 +2905,39 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     })
   }, [openControlCentre])
 
+  // A link from outside the app (main/titleLinks.ts). Main has already brought
+  // the window forward. While something plays or is loading, that is all that
+  // happens: the page would change unseen under the film, and a link is never
+  // a reason to stop one. Anything else on top closes, so the title is what
+  // the click shows.
+  const busyWithPlaybackRef = useRef(false)
+  useEffect(() => {
+    busyWithPlaybackRef.current = Boolean(playbackMedia || resolvingMedia)
+  }, [playbackMedia, resolvingMedia])
+  useEffect(() => {
+    const api = window.api?.mediaHub?.window
+    if (!api?.onOpenTitle) return
+    const open = (link: TitleLink | null): void => {
+      if (!link || busyWithPlaybackRef.current) return
+      closeAssistantRef.current()
+      setPartyPanelOpen(false)
+      setControlCentreOpen(false)
+      openDetail(
+        {
+          id: link.id,
+          mediaKind: link.kind,
+          mediaType: link.kind === 'movie' ? 'movie' : 'series'
+        },
+        undefined,
+        link.season
+      )
+    }
+    // Listening first: main starts pushing the moment the waiting link is taken.
+    const stop = api.onOpenTitle(open)
+    api.takeOpenTitle().then(open, () => {})
+    return stop
+  }, [openDetail])
+
   // Held in refs, not dependencies: refreshWatchStatus's identity changes
   // whenever the home feed or watched-ids query refreshes, and re-subscribing
   // the IPC listener on every one of those would drop events raised in the gap.
@@ -3694,6 +3720,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       continueWatching,
       markContinueWatching,
       removeContinueWatching,
+      dropContinueWatching,
       catalog: browseCatalog.items,
       catalogKindStates: browseCatalog.kindStates,
       refreshCatalog: browseCatalog.refresh,
@@ -3802,6 +3829,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       continueWatching,
       markContinueWatching,
       removeContinueWatching,
+      dropContinueWatching,
       browseCatalog.items,
       browseCatalog.kindStates,
       browseCatalog.refresh,
